@@ -43,13 +43,15 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-auth}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
       INTERNAL_PORT: 5001
-      # BYO SMTP — any host-published MTA or provider (Resend, SES, …). Not bundled.
-      SMTP_HOST: ${SMTP_HOST:?SMTP_HOST is required}
+      # BYO SMTP — required only for self-service registration / password reset.
+      # Leave empty when running AUTH_DISABLE_SIGNUP=true (CLI + invite links).
+      SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:?SMTP_USER is required}
-      SMTP_PASS: ${SMTP_PASS:?SMTP_PASS is required}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-noreply@plat5.test}
       SMTP_TLS_INSECURE: ${SMTP_TLS_INSECURE:-false}
+      AUTH_DISABLE_SIGNUP: ${AUTH_DISABLE_SIGNUP:-}
       PUBLIC_ISSUER_URL: ${PUBLIC_ISSUER_URL:?PUBLIC_ISSUER_URL is required}
       AUTH_ALLOWED_CLIENTS: ${AUTH_ALLOWED_CLIENTS:-plat5}
       AUTH_ALLOWED_REDIRECT_URIS: ${AUTH_ALLOWED_REDIRECT_URIS:?AUTH_ALLOWED_REDIRECT_URIS is required}

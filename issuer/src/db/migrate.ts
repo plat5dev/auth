@@ -10,7 +10,7 @@ const MIGRATION_LOCK_ID = 0x61757468; // "auth"
 export async function migrate(sql: Sql): Promise<void> {
   const dir = join(import.meta.dir, "migrations");
   const files = (await readdir(dir))
-    .filter((f) => f.endsWith(".sql"))
+    .filter((f) => !f.startsWith(".") && f.endsWith(".sql"))
     .sort();
   const migrations = await Promise.all(
     files.map(async (name) => ({

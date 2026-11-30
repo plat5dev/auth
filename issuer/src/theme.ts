@@ -44,33 +44,55 @@ export function defaultTheme(displayName: string): Theme {
 export function loadTheme(opts: {
   displayName: string;
   themeFile?: string | null;
+  disableSignup?: boolean;
+  hidePasswordReset?: boolean;
   readFile?: (path: string) => string;
 }): Theme {
   const displayName = opts.displayName;
   const path = opts.themeFile?.trim() ?? "";
-  if (!path) return defaultTheme(displayName);
 
-  const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
-  let raw: string;
-  try {
-    raw = read(path);
-  } catch {
-    throw new Error(`AUTH_THEME_FILE: cannot read ${path}`);
+  let theme: Theme;
+  if (!path) {
+    theme = defaultTheme(displayName);
+  } else {
+    const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
+    let raw: string;
+    try {
+      raw = read(path);
+    } catch {
+      throw new Error(`AUTH_THEME_FILE: cannot read ${path}`);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`AUTH_THEME_FILE: invalid JSON (${path})`);
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`AUTH_THEME_FILE: must be a JSON object (${path})`);
+    }
+
+    theme = parsed as Theme;
+    const title = typeof theme.title === "string" ? theme.title.trim() : "";
+    if (!title) theme.title = displayName;
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error(`AUTH_THEME_FILE: invalid JSON (${path})`);
+  const extraCss: string[] = [];
+  if (opts.disableSignup) {
+    // Hide the self-service Register link on OpenAuth's password login form.
+    extraCss.push('a[href$="/register"], a[href*="/register?"] { display: none !important; }');
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`AUTH_THEME_FILE: must be a JSON object (${path})`);
+  if (opts.hidePasswordReset) {
+    // Hide forgot-password link when running closed-registration without SMTP.
+    extraCss.push('a[href$="/change"], a[href*="/change?"] { display: none !important; }');
   }
-
-  const theme = parsed as Theme;
-  const title = typeof theme.title === "string" ? theme.title.trim() : "";
-  if (!title) theme.title = displayName;
+  if (extraCss.length > 0) {
+    theme = {
+      ...theme,
+      css: `${theme.css ?? ""}\n${extraCss.join("\n")}`,
+    };
+  }
   return theme;
 }
 

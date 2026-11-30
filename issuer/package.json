@@ -6,6 +6,12 @@
   "scripts": {
     "dev": "bun --watch src/issuer.ts",
     "start": "bun src/issuer.ts",
+    "user:set": "bun src/cli.ts user:set",
+    "user:list": "bun src/cli.ts user:list",
+    "user:delete": "bun src/cli.ts user:delete",
+    "invite:create": "bun src/cli.ts invite:create",
+    "invite:list": "bun src/cli.ts invite:list",
+    "invite:revoke": "bun src/cli.ts invite:revoke",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
