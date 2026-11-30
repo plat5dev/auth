@@ -1,3 +1,5 @@
+import { parseStrictBool } from "./dev/mode.ts";
+
 /**
  * The access token's subject properties. Always `user_id`. `email` only when
  * `AUTH_TOKEN_EMAIL=true` (exact string): for an operator issuer, whose relying
@@ -9,7 +11,7 @@ export type TokenProperties = { user_id: string; email?: string };
 export function tokenEmailEnabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  return env.AUTH_TOKEN_EMAIL === "true";
+  return parseStrictBool("AUTH_TOKEN_EMAIL", env);
 }
 
 export function tokenProperties(

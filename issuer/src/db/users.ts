@@ -12,10 +12,6 @@ export class UsersStore {
 
   constructor(private readonly sql: Sql) {}
 
-  async ping(): Promise<void> {
-    await this.sql`SELECT 1`;
-  }
-
   /** Resolve or create user for provider+identifier. Returns ULID user id. */
   async getOrCreateUser(provider: string, identifier: string): Promise<string> {
     return this.tracer.startActiveSpan("users.get_or_create", async (span) => {

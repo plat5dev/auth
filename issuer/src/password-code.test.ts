@@ -29,7 +29,7 @@ function harness(smtp: boolean) {
 
 describe("login code delivery", () => {
   test("dev mode off + incomplete SMTP: send fails and the code is not logged", async () => {
-    for (const env of [{}, { AUTH_DEV_MODE: "1" }]) {
+    for (const env of [{}, { AUTH_DEV_MODE: "false" }]) {
       const h = harness(false);
       await expect(createSendCode(env, h.deps)(EMAIL, CODE)).rejects.toThrow(SMTP_REQUIRED_MESSAGE);
       expect(h.sent).toHaveLength(0);

@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { parseStrictBool } from "./dev/mode.ts";
 import { ConfigError } from "./errors.ts";
 import { logger } from "./logger.ts";
 
@@ -25,12 +26,30 @@ export function parseSmtpPort(raw: string | undefined): number {
   return port;
 }
 
-export function smtpConfigured(): boolean {
+export function smtpConfigured(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   return Boolean(
-    process.env.SMTP_HOST?.trim() &&
-      process.env.SMTP_USER?.trim() &&
-      process.env.SMTP_PASS,
+    env.SMTP_HOST?.trim() &&
+      env.SMTP_USER?.trim() &&
+      env.SMTP_PASS &&
+      env.SMTP_FROM?.trim(),
   );
+}
+
+/** Fail fast at boot when SMTP is invalid or missing in non-dev self-service mode. */
+export function validateSmtpStartup(
+  devMode: boolean,
+  disableSignup: boolean,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  parseSmtpPort(env.SMTP_PORT);
+  parseStrictBool("SMTP_TLS_INSECURE", env);
+  if (!devMode && !disableSignup && !smtpConfigured(env)) {
+    throw new ConfigError(
+      "SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM must be set unless AUTH_DEV_MODE=true or AUTH_DISABLE_SIGNUP=true",
+    );
+  }
 }
 
 export function getSmtpTransporter() {
@@ -50,7 +69,7 @@ export function getSmtpTransporter() {
     throw new ConfigError("SMTP_USER and SMTP_PASS must be set to send email codes");
   }
 
-  const tlsInsecure = process.env.SMTP_TLS_INSECURE === "true";
+  const tlsInsecure = parseStrictBool("SMTP_TLS_INSECURE", process.env);
 
   smtpTransporter = nodemailer.createTransport({
     host,
@@ -72,7 +91,12 @@ export function getSmtpTransporter() {
   return smtpTransporter;
 }
 
-export function getSmtpFrom() {
-  const raw = process.env.SMTP_FROM?.trim();
-  return raw ? raw : "noreply@plat5.test";
+export function getSmtpFrom(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const raw = env.SMTP_FROM?.trim();
+  if (!raw) {
+    throw new ConfigError("SMTP_FROM must be set to send email codes");
+  }
+  return raw;
 }

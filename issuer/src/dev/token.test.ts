@@ -29,10 +29,37 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     expect(createDevTokenHandler({}, deps())).toBeNull();
   });
 
-  test("only the exact string true enables it", () => {
-    for (const value of ["", "1", "TRUE", "True", "yes", " true"]) {
-      expect(createDevTokenHandler({ AUTH_DEV_MODE: value }, deps())).toBeNull();
+  test("false or empty disables it; invalid values throw", () => {
+    expect(createDevTokenHandler({ AUTH_DEV_MODE: "" }, deps())).toBeNull();
+    expect(createDevTokenHandler({ AUTH_DEV_MODE: "false" }, deps())).toBeNull();
+    for (const value of ["1", "TRUE", "True", "yes"]) {
+      expect(() => createDevTokenHandler({ AUTH_DEV_MODE: value }, deps())).toThrow();
     }
+  });
+
+  test("honors injected env AUTH_TOKEN_EMAIL and enforces allowedAudiences", async () => {
+    const handler = createDevTokenHandler(
+      { AUTH_DEV_MODE: "true", AUTH_TOKEN_EMAIL: "true" },
+      { ...deps(), allowedAudiences: ["plat5-api"] },
+    );
+    expect(handler).not.toBeNull();
+    const bad = await handler!(mintRequest(), "req-aud-bad");
+    expect(bad.status).toBe(422);
+    const badBody = (await bad.json()) as { error: { type: string; details: unknown } };
+    expect(badBody.error.type).toBe("invalid_request_error");
+    expect(badBody.error.details).toBeNull();
+
+    const goodReq = new Request("http://localhost:5000/dev/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "e2e-a@plat5.test", audience: "plat5-api" }),
+    });
+    const good = await handler!(goodReq, "req-aud-ok");
+    expect(good.status).toBe(200);
+    const goodBody = (await good.json()) as { access_token: string };
+    const claims = decodeJwt(goodBody.access_token);
+    expect(claims.aud).toBe("plat5-api");
+    expect((claims.properties as { email?: string }).email).toBe("e2e-a@plat5.test");
   });
 
   test("true: /dev/token mints an access token", async () => {

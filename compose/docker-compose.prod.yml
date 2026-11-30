@@ -33,7 +33,7 @@ services:
     restart: unless-stopped
 
   issuer:
-    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.4.4}
+    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:?set AUTH_VERSION}
     labels:
       service.name: issuer
       service.namespace: auth
@@ -49,7 +49,7 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
-      SMTP_FROM: ${SMTP_FROM:-noreply@plat5.test}
+      SMTP_FROM: ${SMTP_FROM:-}
       SMTP_TLS_INSECURE: ${SMTP_TLS_INSECURE:-false}
       AUTH_DISABLE_SIGNUP: ${AUTH_DISABLE_SIGNUP:-}
       PUBLIC_ISSUER_URL: ${PUBLIC_ISSUER_URL:?PUBLIC_ISSUER_URL is required}

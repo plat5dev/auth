@@ -15,12 +15,12 @@ import { subjects } from "./subjects.ts";
 import { startTelemetry, shutdownTelemetry } from "./telemetry.ts";
 import { startHealthServer } from "./health.ts";
 import { createCorsHeaders } from "./cors.ts";
-import { getSmtpFrom, getSmtpTransporter, smtpConfigured } from "./smtp.ts";
-import { logDevModeStartup } from "./dev/mode.ts";
+import { getSmtpFrom, getSmtpTransporter, smtpConfigured, validateSmtpStartup } from "./smtp.ts";
+import { devModeEnabled, logDevModeStartup } from "./dev/mode.ts";
 import { installClientErrorBoundary } from "./client-error.ts";
 import { createDevTokenHandler } from "./dev/token.ts";
 import { seedDevUsers } from "./dev/users.ts";
-import { tokenProperties } from "./token-properties.ts";
+import { tokenEmailEnabled, tokenProperties } from "./token-properties.ts";
 import { createSendCode } from "./password-code.ts";
 import { applyPublicIssuerUrl, parsePublicIssuerUrl } from "./public-issuer.ts";
 import { resolveRequestId } from "./request-id.ts";
@@ -156,9 +156,10 @@ if (disableSignup) {
   logger.info("AUTH_DISABLE_SIGNUP=true: self-service registration is disabled (invite & CLI onboarding only)");
 }
 
-// AUTH_DEV_MODE=true (exact string) enables the dev-only conveniences:
-// POST /dev/token and logging login codes when SMTP is incomplete.
+// Fail fast on invalid boolean flags or missing SMTP when running non-dev self-service.
+tokenEmailEnabled(process.env);
 logDevModeStartup(process.env, logger);
+validateSmtpStartup(devModeEnabled(process.env), disableSignup, process.env);
 const seeded = await seedDevUsers(process.env, { storage, users: usersStore });
 if (seeded.length > 0) {
   logger.warn("AUTH_DEV_USERS: seeded password logins", { emails: seeded.join(",") });
@@ -167,6 +168,7 @@ const devToken = createDevTokenHandler(process.env, {
   storage,
   users: usersStore,
   allowedClients,
+  allowedAudiences,
 });
 
 const sendCode = createSendCode(process.env, {
@@ -348,9 +350,11 @@ function serviceUnavailableResponse(
   return new Response(
     JSON.stringify({
       error: {
+        type: "api_error",
         code: "SERVICE_UNAVAILABLE",
         message: "Service temporarily unavailable",
         request_id: requestId,
+        details: null,
       },
     }),
     {
@@ -379,9 +383,11 @@ function internalErrorResponse(requestId: string, headers: Record<string, string
   return new Response(
     JSON.stringify({
       error: {
+        type: "api_error",
         code: "INTERNAL_ERROR",
         message: "An unexpected error occurred",
         request_id: requestId,
+        details: null,
       },
     }),
     {

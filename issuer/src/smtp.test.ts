@@ -24,15 +24,15 @@ describe("SMTP env edge cases", () => {
     }
   });
 
-  test("getSmtpFrom treats empty and whitespace-only as default", () => {
+  test("getSmtpFrom requires a non-empty address", () => {
     delete process.env.SMTP_FROM;
-    expect(getSmtpFrom()).toBe("noreply@plat5.test");
+    expect(() => getSmtpFrom()).toThrow(ConfigError);
 
     process.env.SMTP_FROM = "";
-    expect(getSmtpFrom()).toBe("noreply@plat5.test");
+    expect(() => getSmtpFrom()).toThrow(ConfigError);
 
     process.env.SMTP_FROM = "   ";
-    expect(getSmtpFrom()).toBe("noreply@plat5.test");
+    expect(() => getSmtpFrom()).toThrow(ConfigError);
 
     process.env.SMTP_FROM = "  auth@example.com  ";
     expect(getSmtpFrom()).toBe("auth@example.com");

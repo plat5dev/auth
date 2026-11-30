@@ -7,10 +7,12 @@
  * or single-use invite links (`/invite/<token>`).
  */
 
+import { parseStrictBool } from "./dev/mode.ts";
+
 export function signupDisabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  return env.AUTH_DISABLE_SIGNUP === "true";
+  return parseStrictBool("AUTH_DISABLE_SIGNUP", env);
 }
 
 export function isRegisterPath(pathname: string): boolean {
@@ -36,9 +38,11 @@ export function signupDisabledResponse(
     return new Response(
       JSON.stringify({
         error: {
+          type: "invalid_request_error",
           code: "SIGNUP_DISABLED",
           message: "Self-service registration is disabled. Use an invite link to create an account.",
           request_id: requestId,
+          details: null,
         },
       }),
       {

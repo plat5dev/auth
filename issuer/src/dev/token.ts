@@ -12,6 +12,8 @@ export type DevTokenDeps = {
   storage: StorageAdapter;
   users: Pick<UsersStore, "getOrCreateUser">;
   allowedClients: string[];
+  /** Optional AUTH_ALLOWED_AUDIENCES restriction (empty = unrestricted). */
+  allowedAudiences?: string[];
   /** Identity provider label stored on the user row (matches password flow). */
   provider?: string;
 };
@@ -84,9 +86,11 @@ export async function handleDevToken(
       405,
       {
         error: {
+          type: "invalid_request_error",
           code: "METHOD_NOT_ALLOWED",
           message: "POST only",
           request_id: requestId,
+          details: null,
         },
       },
       requestId,
@@ -101,9 +105,11 @@ export async function handleDevToken(
       400,
       {
         error: {
-          code: "VALIDATION_ERROR",
+          type: "invalid_request_error",
+          code: "INVALID_REQUEST",
           message: "Invalid JSON body",
           request_id: requestId,
+          details: null,
         },
       },
       requestId,
@@ -124,15 +130,24 @@ export async function handleDevToken(
     typeof (body as { client_id: unknown }).client_id === "string"
       ? (body as { client_id: string }).client_id.trim()
       : (deps.allowedClients[0] ?? "plat5");
+  const audienceRaw =
+    typeof body === "object" &&
+    body !== null &&
+    "audience" in body &&
+    typeof (body as { audience: unknown }).audience === "string"
+      ? (body as { audience: string }).audience.trim()
+      : clientIdRaw;
 
   if (!email || !email.includes("@")) {
     return json(
       422,
       {
         error: {
+          type: "invalid_request_error",
           code: "VALIDATION_ERROR",
           message: "email is required",
           request_id: requestId,
+          details: null,
         },
       },
       requestId,
@@ -148,9 +163,28 @@ export async function handleDevToken(
       422,
       {
         error: {
+          type: "invalid_request_error",
           code: "VALIDATION_ERROR",
           message: `client_id not allowed: ${clientIdRaw}${allowedHint}`,
           request_id: requestId,
+          details: null,
+        },
+      },
+      requestId,
+    );
+  }
+
+  const allowedAudiences = deps.allowedAudiences ?? [];
+  if (allowedAudiences.length > 0 && !allowedAudiences.includes(audienceRaw)) {
+    return json(
+      422,
+      {
+        error: {
+          type: "invalid_request_error",
+          code: "VALIDATION_ERROR",
+          message: `audience not allowed: ${audienceRaw} (allowed: ${allowedAudiences.join(", ")})`,
+          request_id: requestId,
+          details: null,
         },
       },
       requestId,
@@ -159,7 +193,7 @@ export async function handleDevToken(
 
   const provider = deps.provider ?? "password";
   const userId = await deps.users.getOrCreateUser(provider, email);
-  const properties = tokenProperties(userId, email);
+  const properties = tokenProperties(userId, email, env);
   const subject = await resolveSubject("user", properties);
   const keys = await signingKeys(deps.storage);
   const key = keys.find((k) => !k.expired) ?? keys[0];
@@ -168,9 +202,11 @@ export async function handleDevToken(
       500,
       {
         error: {
+          type: "api_error",
           code: "INTERNAL_ERROR",
           message: "No signing key available",
           request_id: requestId,
+          details: null,
         },
       },
       requestId,
@@ -182,7 +218,7 @@ export async function handleDevToken(
     mode: "access",
     type: "user",
     properties,
-    aud: clientIdRaw,
+    aud: audienceRaw,
     iss: issuerFromRequest(request, env),
     sub: subject,
   })

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { ConfigError } from "../errors.ts";
 import { logDevModeStartup } from "./mode.ts";
 
 function capture() {
@@ -28,14 +29,16 @@ describe("AUTH_DEV_MODE startup", () => {
     expect(c.warn[0]).toContain("AUTH_DEV_MODE=true");
   });
 
-  test("any other value logs one info line and does not enable dev mode", () => {
-    for (const value of ["TRUE", "True", "1", "yes", " true", ""]) {
+  test("false or empty logs nothing; invalid values throw ConfigError", () => {
+    for (const value of ["false", ""]) {
       const c = capture();
       logDevModeStartup({ AUTH_DEV_MODE: value }, c.log);
       expect(c.warn).toHaveLength(0);
-      expect(c.info).toEqual([
-        'AUTH_DEV_MODE is set but dev mode is off; only the exact string "true" enables it',
-      ]);
+      expect(c.info).toHaveLength(0);
+    }
+    for (const value of ["TRUE", "True", "1", "yes"]) {
+      const c = capture();
+      expect(() => logDevModeStartup({ AUTH_DEV_MODE: value }, c.log)).toThrow(ConfigError);
     }
   });
 
