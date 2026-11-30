@@ -10,8 +10,10 @@
 export function authorizeStartLocation(
   request: Request,
   location: string | null,
+  opts: { disableSignup?: boolean } = {},
 ): string | null {
   if (!location) return location;
+  if (opts.disableSignup) return location;
   if (!wantsRegisterStart(request)) return location;
   return rewriteProviderLoginToRegister(location) ?? location;
 }

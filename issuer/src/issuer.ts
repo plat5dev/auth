@@ -27,6 +27,8 @@ import { resolveRequestId } from "./request-id.ts";
 import { authorizeStartLocation } from "./authorize-start.ts";
 import { withTokenType } from "./token-type.ts";
 import { loadTheme, verificationEmail } from "./theme.ts";
+import { isRegisterPath, signupDisabled, signupDisabledResponse } from "./signup-gate.ts";
+import { createInviteHandler, InvitesStore } from "./invites.ts";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 
@@ -57,9 +59,12 @@ function envPort(name: string, fallback: number): number {
 }
 
 const displayName = envString("AUTH_DISPLAY_NAME", "Plat5");
+const disableSignup = signupDisabled(process.env);
 const theme = loadTheme({
   displayName,
   themeFile: process.env.AUTH_THEME_FILE,
+  disableSignup,
+  hidePasswordReset: disableSignup && !smtpConfigured(),
 });
 const publicIssuerUrl = parsePublicIssuerUrl(process.env);
 
@@ -82,6 +87,7 @@ const sql = connect();
 await migrate(sql);
 const storage = new PostgresStorage(sql);
 const usersStore = new UsersStore(sql);
+const invitesStore = new InvitesStore(sql);
 
 const tracer = trace.getTracer("issuer.issuer");
 const meter = metrics.getMeter("issuer.issuer");
@@ -102,9 +108,10 @@ const purgeExpiredCounter = meter.createCounter("auth_kv_purge_total", {
 async function runPurgeExpired() {
   try {
     const removed = await storage.purgeExpired();
+    const removedInvites = await invitesStore.purgeExpired();
     purgeExpiredCounter.add(1, { outcome: "success" });
-    if (removed > 0) {
-      logger.info("Purged expired OpenAuth rows", { removed });
+    if (removed > 0 || removedInvites > 0) {
+      logger.info("Purged expired OpenAuth rows", { removed, removed_invites: removedInvites });
     }
   } catch (error) {
     purgeExpiredCounter.add(1, { outcome: "error" });
@@ -136,6 +143,18 @@ const allowedAudiences = csvEnv("AUTH_ALLOWED_AUDIENCES", []);
 // Browser SPA origins for token refresh CORS. Empty until a client exists.
 const allowedOrigins = csvEnv("AUTH_ALLOWED_ORIGINS", []);
 const getCorsHeaders = createCorsHeaders(allowedOrigins);
+
+const handleInvite = createInviteHandler({
+  invites: invitesStore,
+  storage,
+  users: usersStore,
+  displayName,
+  appUrl: allowedOrigins[0] ?? null,
+});
+
+if (disableSignup) {
+  logger.info("AUTH_DISABLE_SIGNUP=true: self-service registration is disabled (invite & CLI onboarding only)");
+}
 
 // AUTH_DEV_MODE=true (exact string) enables the dev-only conveniences:
 // POST /dev/token and logging login codes when SMTP is incomplete.
@@ -399,6 +418,22 @@ async function handleRequest(request: Request, server?: unknown): Promise<Respon
     }
   }
 
+  // Single-use admin invite links (`/invite/<token>`)
+  const inviteMatch = url.pathname.match(/^\/invite\/([A-Za-z0-9_-]{16,128})$/);
+  if (inviteMatch) {
+    return served(
+      request,
+      requestId,
+      () => handleInvite(request, inviteMatch[1]!, requestId),
+      (error) => fallbackErrorResponse(error, requestId, {}),
+    );
+  }
+
+  // Closed-registration gate: block self-service /{provider}/register when AUTH_DISABLE_SIGNUP=true
+  if (disableSignup && isRegisterPath(url.pathname)) {
+    return signupDisabledResponse(request, displayName, requestId, getCorsHeaders(request));
+  }
+
   // Dev-only mint: only registered when AUTH_DEV_MODE=true
   if (devToken && url.pathname === "/dev/token") {
     return served(
@@ -422,7 +457,9 @@ async function handleRequest(request: Request, server?: unknown): Promise<Respon
         newHeaders.set(key, value);
       }
       newHeaders.set("X-Request-ID", requestId);
-      const startLocation = authorizeStartLocation(request, newHeaders.get("Location"));
+      const startLocation = authorizeStartLocation(request, newHeaders.get("Location"), {
+        disableSignup,
+      });
       if (startLocation !== null) {
         newHeaders.set("Location", startLocation);
       }
