@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { MemoryStorage } from "@openauthjs/openauth/storage/memory";
 import { decodeJwt } from "jose";
 
+import { MemorySigningKeyStore } from "../keys.ts";
 import { devModeEnabled } from "./mode.ts";
 import { createDevTokenHandler, type DevTokenDeps } from "./token.ts";
 
@@ -9,7 +9,7 @@ const USER_ID = "01TESTUSERID00000000000000";
 
 function deps(): DevTokenDeps {
   return {
-    storage: MemoryStorage(),
+    keys: new MemorySigningKeyStore(),
     users: { getOrCreateUser: async () => USER_ID },
     allowedClients: ["plat5"],
   };
@@ -59,10 +59,11 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     const goodBody = (await good.json()) as { access_token: string };
     const claims = decodeJwt(goodBody.access_token);
     expect(claims.aud).toBe("plat5-api");
-    expect((claims.properties as { email?: string }).email).toBe("e2e-a@plat5.test");
+    expect(claims.sub).toBe(USER_ID);
+    expect(claims.email).toBe("e2e-a@plat5.test");
   });
 
-  test("true: /dev/token mints an access token", async () => {
+  test("true: /dev/token mints an access token with standard sub claim", async () => {
     const handler = createDevTokenHandler({ AUTH_DEV_MODE: "true" }, deps());
     expect(handler).not.toBeNull();
     const res = await handler!(mintRequest(), "req-1");
@@ -71,7 +72,8 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     expect(body.user_id).toBe(USER_ID);
     const claims = decodeJwt(body.access_token);
     expect(claims.aud).toBe("plat5");
-    expect((claims.properties as { user_id: string }).user_id).toBe(USER_ID);
+    expect(claims.sub).toBe(USER_ID);
+    expect(claims.email).toBeUndefined();
   });
 
   test("trims and validates PUBLIC_ISSUER_URL", async () => {

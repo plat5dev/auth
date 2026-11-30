@@ -1,8 +1,19 @@
 import { readFileSync } from "node:fs";
-import type { Theme } from "@openauthjs/openauth/ui/theme";
 
-// Plat5's look (plat5.com): paper and ink, the blue bar, Inter. Light or dark follows
-// the system. A theme file (AUTH_THEME_FILE) replaces all of it.
+export type ColorScheme<T = string> = T | { light: T; dark: T };
+
+export interface Theme {
+  title?: string;
+  favicon?: string;
+  logo?: ColorScheme<string>;
+  background?: ColorScheme<string>;
+  primary?: ColorScheme<string>;
+  font?: {
+    family?: string;
+  };
+  radius?: "none" | "sm" | "md" | "lg" | "full";
+  css?: string;
+}
 
 /** Inter, served by the issuer, for themes that want it: `font-family: "Inter Variable"`. */
 export const INTER_FONT_FACE = `@font-face {
@@ -33,66 +44,43 @@ export function defaultTheme(displayName: string): Theme {
       family: '"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif',
     },
     radius: "sm",
-    css: `${INTER_FONT_FACE}
-:root { color-scheme: light dark; }
-[data-component="logo"] { height: 2rem; margin-bottom: 0.5rem; }
-[data-component="button"] { font-weight: 600; }
-[data-component="link"] { text-decoration-thickness: 1px; }`,
+    css: `${INTER_FONT_FACE}\n:root { color-scheme: light dark; }`,
   };
 }
 
 export function loadTheme(opts: {
   displayName: string;
   themeFile?: string | null;
-  disableSignup?: boolean;
-  hidePasswordReset?: boolean;
   readFile?: (path: string) => string;
 }): Theme {
   const displayName = opts.displayName;
   const path = opts.themeFile?.trim() ?? "";
 
-  let theme: Theme;
   if (!path) {
-    theme = defaultTheme(displayName);
-  } else {
-    const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
-    let raw: string;
-    try {
-      raw = read(path);
-    } catch {
-      throw new Error(`AUTH_THEME_FILE: cannot read ${path}`);
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error(`AUTH_THEME_FILE: invalid JSON (${path})`);
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`AUTH_THEME_FILE: must be a JSON object (${path})`);
-    }
-
-    theme = parsed as Theme;
-    const title = typeof theme.title === "string" ? theme.title.trim() : "";
-    if (!title) theme.title = displayName;
+    return defaultTheme(displayName);
   }
 
-  const extraCss: string[] = [];
-  if (opts.disableSignup) {
-    // Hide the self-service Register link on OpenAuth's password login form.
-    extraCss.push('a[href$="/register"], a[href*="/register?"] { display: none !important; }');
+  const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
+  let raw: string;
+  try {
+    raw = read(path);
+  } catch {
+    throw new Error(`AUTH_THEME_FILE: cannot read ${path}`);
   }
-  if (opts.hidePasswordReset) {
-    // Hide forgot-password link when running closed-registration without SMTP.
-    extraCss.push('a[href$="/change"], a[href*="/change?"] { display: none !important; }');
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`AUTH_THEME_FILE: invalid JSON (${path})`);
   }
-  if (extraCss.length > 0) {
-    theme = {
-      ...theme,
-      css: `${theme.css ?? ""}\n${extraCss.join("\n")}`,
-    };
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`AUTH_THEME_FILE: must be a JSON object (${path})`);
   }
+
+  const theme = parsed as Theme;
+  const title = typeof theme.title === "string" ? theme.title.trim() : "";
+  if (!title) theme.title = displayName;
   return theme;
 }
 

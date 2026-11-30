@@ -1,15 +1,11 @@
-import { SignJWT } from "jose";
-import { signingKeys } from "@openauthjs/openauth/keys";
-import type { StorageAdapter } from "@openauthjs/openauth/storage/storage";
 import type { UsersStore } from "../db/users.ts";
+import { ACCESS_TOKEN_TTL_SECS, signAccessToken, type SigningKeyStore } from "../keys.ts";
+import { parsePublicIssuerUrl, resolveIssuerUrl } from "../public-issuer.ts";
+import { tokenEmailEnabled } from "../token-properties.ts";
 import { devModeEnabled } from "./mode.ts";
-import { formatPublicIssuerUrl, parsePublicIssuerUrl } from "../public-issuer.ts";
-import { tokenProperties } from "../token-properties.ts";
-
-const ACCESS_TTL_SECS = 60 * 60;
 
 export type DevTokenDeps = {
-  storage: StorageAdapter;
+  keys: SigningKeyStore;
   users: Pick<UsersStore, "getOrCreateUser">;
   allowedClients: string[];
   /** Optional AUTH_ALLOWED_AUDIENCES restriction (empty = unrestricted). */
@@ -18,32 +14,7 @@ export type DevTokenDeps = {
   provider?: string;
 };
 
-async function resolveSubject(
-  type: string,
-  properties: Record<string, unknown>,
-): Promise<string> {
-  const jsonString = JSON.stringify(properties);
-  const data = new TextEncoder().encode(jsonString);
-  const hashBuffer = await crypto.subtle.digest("SHA-1", data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hashHex = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `${type}:${hashHex.slice(0, 16)}`;
-}
-
-function issuerFromRequest(
-  request: Request,
-  env: Record<string, string | undefined> = process.env,
-): string {
-  const parsed = parsePublicIssuerUrl(env);
-  if (parsed) return formatPublicIssuerUrl(parsed);
-  return new URL(request.url).origin;
-}
-
-function json(
-  status: number,
-  body: unknown,
-  requestId: string,
-): Response {
+function json(status: number, body: unknown, requestId: string): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -53,14 +24,10 @@ function json(
   });
 }
 
-export type DevTokenHandler = (
-  request: Request,
-  requestId: string,
-) => Promise<Response>;
+export type DevTokenHandler = (request: Request, requestId: string) => Promise<Response>;
 
 /**
- * Returns the `/dev/token` handler, or `null` unless `AUTH_DEV_MODE=true`
- * (route not registered; requests fall through to OpenAuth → 404).
+ * Returns the `/dev/token` handler, or `null` unless `AUTH_DEV_MODE=true`.
  */
 export function createDevTokenHandler(
   env: Record<string, string | undefined>,
@@ -72,8 +39,9 @@ export function createDevTokenHandler(
 }
 
 /**
- * Dev-only: mint an access token for an email without the OAuth login flow.
- * getOrCreateUser so fixture emails stay stable across runs.
+ * Dev-only: mint a standard OAuth 2.0 JWT access token for an email without
+ * walking the browser login flow. Uses `getOrCreateUser` so fixture emails
+ * stay stable across runs.
  */
 export async function handleDevToken(
   request: Request,
@@ -193,49 +161,25 @@ export async function handleDevToken(
 
   const provider = deps.provider ?? "password";
   const userId = await deps.users.getOrCreateUser(provider, email);
-  const properties = tokenProperties(userId, email, env);
-  const subject = await resolveSubject("user", properties);
-  const keys = await signingKeys(deps.storage);
-  const key = keys.find((k) => !k.expired) ?? keys[0];
-  if (!key) {
-    return json(
-      500,
-      {
-        error: {
-          type: "api_error",
-          code: "INTERNAL_ERROR",
-          message: "No signing key available",
-          request_id: requestId,
-          details: null,
-        },
-      },
-      requestId,
-    );
-  }
+  const key = await deps.keys.getActiveKey();
+  const parsedIssuer = parsePublicIssuerUrl(env);
+  const issuer = resolveIssuerUrl(request, parsedIssuer);
 
-  const now = Math.floor(Date.now() / 1000);
-  const accessToken = await new SignJWT({
-    mode: "access",
-    type: "user",
-    properties,
-    aud: audienceRaw,
-    iss: issuerFromRequest(request, env),
-    sub: subject,
-  })
-    .setExpirationTime(now + ACCESS_TTL_SECS)
-    .setProtectedHeader({
-      alg: key.alg,
-      kid: key.id,
-      typ: "JWT",
-    })
-    .sign(key.private);
+  const accessToken = await signAccessToken({
+    key,
+    issuer,
+    subject: userId,
+    audience: audienceRaw,
+    email: tokenEmailEnabled(env) ? email : undefined,
+    ttlSeconds: ACCESS_TOKEN_TTL_SECS,
+  });
 
   return json(
     200,
     {
       access_token: accessToken,
       token_type: "Bearer",
-      expires_in: ACCESS_TTL_SECS,
+      expires_in: ACCESS_TOKEN_TTL_SECS,
       user_id: userId,
     },
     requestId,

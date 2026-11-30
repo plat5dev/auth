@@ -1,6 +1,6 @@
 # Plat5 Auth
 
-Optional **reference OAuth 2.0 issuer of signed JWT access tokens**, built on OpenAuth (password codes + JWKS), for the Plat5 product family. Its tokens carry no name: a relying party like Plat5 owns names.
+Optional **reference OAuth 2.0 issuer of signed JWT access tokens** (authorization code + PKCE, rotating refresh tokens, password + email verification codes, JWKS) for the Plat5 product family. Its tokens carry no name: a relying party like Plat5 owns names.
 
 Self-contained: own compose network, own Postgres, own docs. Listens on `5000` (dev compose publishes it on host `5401`); relying parties point at the host/public URL like any external IdP.
 
@@ -54,7 +54,7 @@ Plat5 accepts any issuer of signed JWT access tokens. Point gateway env at this 
 |-----------|----------------|
 | `AUTH_ISSUER` | Public issuer URL (e.g. `https://auth.example.com`) |
 | `AUTH_JWKS_URI` | URL the gateway container can fetch JWKS |
-| `AUTH_SUBJECT_CLAIM` | `properties.user_id` (OpenAuth's own `sub` is a hash of the token's properties, so it isn't stable) |
+| `AUTH_SUBJECT_CLAIM` | `sub` (standard JWT subject holding the user's stable ULID) |
 | `AUTH_ALLOWED_AUDIENCES` | e.g. `plat5` |
 
 Local dev: [`plat5dev/cli`](https://github.com/plat5dev/cli) runs Plat5 Auth as its `auth` module, on unless `plat5.local.yml` turns it off, in dev mode on `5401`. Self-host: [plat5dev/plat5 deploy](https://github.com/plat5dev/plat5/blob/master/docs/guides/deploy.md).

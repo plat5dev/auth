@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { ScryptHasher } from "@openauthjs/openauth/provider/password";
-import { MemoryStorage } from "@openauthjs/openauth/storage/memory";
-import { Storage } from "@openauthjs/openauth/storage/storage";
 
+import { verifyPassword } from "../crypto.ts";
+import { MemoryOAuthStore } from "../oauth/store.ts";
 import { parseDevUsers, seedDevUsers } from "./users.ts";
 
 describe("parseDevUsers", () => {
@@ -31,9 +30,11 @@ describe("parseDevUsers", () => {
 describe("seedDevUsers", () => {
   function deps() {
     const created: string[] = [];
+    const store = new MemoryOAuthStore();
     return {
       created,
-      storage: MemoryStorage(),
+      store,
+      credentials: store,
       users: {
         getOrCreateUser: async (_provider: string, email: string) => {
           created.push(email);
@@ -43,7 +44,7 @@ describe("seedDevUsers", () => {
     };
   }
 
-  test("writes a password the provider's hasher verifies, and the user row", async () => {
+  test("writes an argon2id password hash and user row", async () => {
     const d = deps();
     const seeded = await seedDevUsers(
       { AUTH_DEV_MODE: "true", AUTH_DEV_USERS: "dev@example.com:password" },
@@ -51,9 +52,10 @@ describe("seedDevUsers", () => {
     );
     expect(seeded).toEqual(["dev@example.com"]);
     expect(d.created).toEqual(["dev@example.com"]);
-    const hash = await Storage.get<any>(d.storage, ["email", "dev@example.com", "password"]);
-    expect(await ScryptHasher().verify("password", hash)).toBe(true);
-    expect(await ScryptHasher().verify("wrong-password", hash)).toBe(false);
+    const hash = await d.store.getPasswordHash("dev@example.com");
+    expect(hash).toBeTruthy();
+    expect(await verifyPassword("password", hash!)).toBe(true);
+    expect(await verifyPassword("wrong-password", hash!)).toBe(false);
   });
 
   test("needs dev mode", async () => {

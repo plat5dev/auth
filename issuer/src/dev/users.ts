@@ -1,15 +1,14 @@
-import { ScryptHasher } from "@openauthjs/openauth/provider/password";
-import { Storage, type StorageAdapter } from "@openauthjs/openauth/storage/storage";
+import { hashPassword } from "../crypto.ts";
 import type { UsersStore } from "../db/users.ts";
+import type { PasswordCredentialsRepo } from "../oauth/store.ts";
 import { devModeEnabled } from "./mode.ts";
 
 export type DevUser = { email: string; password: string };
 
 /**
  * Parses `AUTH_DEV_USERS`: comma-separated `email:password` pairs.
- * Emails are lowercased, like the password provider does. A pair without
- * both parts, or with a password under 8 characters, is an error: the login
- * form would refuse that password, so the seeded user could never sign in.
+ * Emails are lowercased. A pair without both parts, or with a password under
+ * 8 characters, is an error: the login form would refuse that password.
  */
 export function parseDevUsers(raw: string | undefined): DevUser[] {
   if (!raw?.trim()) return [];
@@ -32,15 +31,14 @@ export function parseDevUsers(raw: string | undefined): DevUser[] {
 }
 
 export type SeedDevUsersDeps = {
-  storage: StorageAdapter;
+  credentials: Pick<PasswordCredentialsRepo, "setPassword">;
   users: Pick<UsersStore, "getOrCreateUser">;
 };
 
 /**
- * Dev-only: gives each `AUTH_DEV_USERS` email a password login, the same
- * record the register flow writes, and its user row. Runs at boot and sets
- * the password every time, so the env stays the truth. Off unless
- * `AUTH_DEV_MODE=true`. Returns the seeded emails.
+ * Dev-only: gives each `AUTH_DEV_USERS` email a password login and its user row.
+ * Runs at boot and sets the password every time, so the env stays the truth.
+ * Off unless `AUTH_DEV_MODE=true`. Returns the seeded emails.
  */
 export async function seedDevUsers(
   env: Record<string, string | undefined>,
@@ -51,9 +49,8 @@ export async function seedDevUsers(
   if (!devModeEnabled(env)) {
     throw new Error("AUTH_DEV_USERS needs AUTH_DEV_MODE=true");
   }
-  const hasher = ScryptHasher();
   for (const u of users) {
-    await Storage.set(deps.storage, ["email", u.email, "password"], await hasher.hash(u.password));
+    await deps.credentials.setPassword(u.email, await hashPassword(u.password));
     await deps.users.getOrCreateUser("password", u.email);
   }
   return users.map((u) => u.email);

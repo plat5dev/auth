@@ -1,10 +1,6 @@
 /**
- * OpenAuth 0.4.3 has no `issuer:` config. Real JWT `iss` and the authorization
- * server metadata (RFC 8414) come from getRelativeUrl (request origin +
- * X-Forwarded-Host/Proto/Port).
- *
- * When PUBLIC_ISSUER_URL is set, inject those headers so OpenAuth pins `iss`
- * to the public origin relying parties use as AUTH_ISSUER. Does not rewrite JWTs.
+ * Parses `PUBLIC_ISSUER_URL` so JWT `iss` and RFC 8414 authorization server
+ * metadata stay pinned to the public origin relying parties use as `AUTH_ISSUER`.
  */
 export function parsePublicIssuerUrl(
   env: Record<string, string | undefined> = process.env,
@@ -35,20 +31,16 @@ export function formatPublicIssuerUrl(url: URL): string {
   return url.href.replace(/\/+$/, "");
 }
 
-export function applyPublicIssuerUrl(
+/**
+ * Resolves the issuer base URL for a request: pinned `PUBLIC_ISSUER_URL` when
+ * configured, otherwise the incoming request's origin.
+ */
+export function resolveIssuerUrl(
   request: Request,
   parsed: URL | null | undefined = undefined,
-): Request {
+): string {
   const publicUrl =
     parsed === undefined ? parsePublicIssuerUrl(process.env) : parsed;
-  if (!publicUrl) return request;
-
-  const headers = new Headers(request.headers);
-  headers.set("x-forwarded-host", publicUrl.host);
-  headers.set("x-forwarded-proto", publicUrl.protocol.replace(/:$/, ""));
-  headers.set(
-    "x-forwarded-port",
-    publicUrl.port || (publicUrl.protocol === "https:" ? "443" : "80"),
-  );
-  return new Request(request, { headers });
+  if (publicUrl) return formatPublicIssuerUrl(publicUrl);
+  return new URL(request.url).origin;
 }

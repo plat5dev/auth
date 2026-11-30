@@ -1,10 +1,9 @@
-import { ScryptHasher } from "@openauthjs/openauth/provider/password";
-import { Storage } from "@openauthjs/openauth/storage/storage";
-import { connect } from "./db/pool.ts";
+import { hashPassword } from "./crypto.ts";
 import { migrate } from "./db/migrate.ts";
+import { connect } from "./db/pool.ts";
 import { UsersStore } from "./db/users.ts";
-import { PostgresStorage } from "./storage/postgres.ts";
 import { InvitesStore, isValidEmail, normalizeEmail, parseTtlMs } from "./invites.ts";
+import { PostgresOAuthStore } from "./oauth/store.ts";
 import { parsePublicIssuerUrl } from "./public-issuer.ts";
 
 function usage(): never {
@@ -41,7 +40,7 @@ if (!command) usage();
 
 const sql = connect();
 await migrate(sql);
-const storage = new PostgresStorage(sql);
+const store = new PostgresOAuthStore(sql);
 const users = new UsersStore(sql);
 const invites = new InvitesStore(sql);
 
@@ -60,8 +59,7 @@ try {
       process.exit(1);
     }
 
-    const hasher = ScryptHasher();
-    await Storage.set(storage, ["email", email, "password"], await hasher.hash(password));
+    await store.setPassword(email, await hashPassword(password));
     const userId = await users.getOrCreateUser("password", email);
     console.log(`Set password for ${email} (user_id=${userId})`);
   } else if (command === "user:list") {
@@ -82,7 +80,7 @@ try {
     const rawEmail = args[0];
     if (!rawEmail) usage();
     const email = normalizeEmail(rawEmail);
-    await Storage.remove(storage, ["email", email, "password"]);
+    await store.deletePassword(email);
     await sql`
       DELETE FROM user_identities WHERE provider = 'password' AND identifier = ${email}
     `;
@@ -125,7 +123,7 @@ try {
     if (!id) usage();
     const ok = await invites.revokeInvite(id);
     if (!ok) {
-      console.error(`Invite ${id} not found.`);
+      console.error(`Invite not found: ${id}`);
       process.exit(1);
     }
     console.log(`Revoked invite ${id}`);

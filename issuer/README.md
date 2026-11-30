@@ -1,6 +1,6 @@
 # Issuer
 
-Bun-based service for **Plat5 Auth**, an OAuth 2.0 issuer of signed JWT access tokens built on OpenAuth. Issues access and refresh tokens (no ID token; no name in any token) and serves JWKS and authorization server metadata (RFC 8414).
+Bun-based service for **Plat5 Auth**, a native OAuth 2.0 issuer of signed JWT access tokens. Issues ES256 access tokens and rotating refresh tokens (no ID token; no name in any token) and serves JWKS and authorization server metadata (RFC 8414).
 
 ## Local development
 
@@ -19,7 +19,7 @@ bun test
 
 Entry point: `src/issuer.ts`
 
-Login UI theme is an OpenAuth `Theme`. Omit `AUTH_THEME_FILE` for the bundled light theme and `/static/*` assets (`public/`). Set `AUTH_THEME_FILE` to a JSON file and bind-mount it; missing/invalid JSON fails startup. `AUTH_DISPLAY_NAME` is the password-challenge email name, and fills `theme.title` when the file omits `title`.
+Login UI theme is a JSON `Theme` object. Omit `AUTH_THEME_FILE` for the bundled Plat5 theme and `/static/*` assets (`public/`). Set `AUTH_THEME_FILE` to a JSON file and bind-mount it; missing/invalid JSON fails startup. `AUTH_DISPLAY_NAME` is the password-challenge email name, and fills `theme.title` when the file omits `title`.
 
 Prefer compose from the Auth product root:
 
@@ -32,9 +32,9 @@ cd ../compose && docker compose up --build
 | Concern | Store |
 |---------|--------|
 | Users + identities | Postgres schema **`users`** (`DATABASE_URL`) |
-| OpenAuth (codes, refresh, passwords, auto signing keys) | Postgres table **`users.openauth_kv`** |
+| OAuth 2.0 & credentials (sessions, codes, refresh tokens, passwords, signing keys, invites) | Postgres tables in schema **`users`** |
 
-User ids are **ULID**. JWT subject properties: `{ "user_id" }` → claim path `properties.user_id` for relying parties.
+User ids are **ULID** stored directly in the standard JWT `sub` claim (plus top-level `email` when `AUTH_TOKEN_EMAIL=true`).
 
 ## Env
 
@@ -42,14 +42,14 @@ User ids are **ULID**. JWT subject properties: `{ "user_id" }` → claim path `p
 |-----|---------|
 | `DATABASE_URL` | Auth Postgres |
 | `PORT` | Public OAuth 2.0 + Auth UI (default `5000`) |
-| `PUBLIC_ISSUER_URL` | Pin JWT `iss` + authorization server metadata (injected as `X-Forwarded-*` for OpenAuth) |
+| `PUBLIC_ISSUER_URL` | Pin JWT `iss` + RFC 8414 authorization server metadata |
 | `INTERNAL_PORT` | Health + `/metrics` (default `5001`) |
 | `AUTH_ALLOWED_CLIENTS` | OAuth client IDs (default `plat5`) |
 | `AUTH_ALLOWED_REDIRECT_URIS` | Redirect URIs |
 | `AUTH_ALLOWED_AUDIENCES` | Optional audience allowlist (empty = any) |
 | `AUTH_ALLOWED_ORIGINS` | Browser CORS origins |
 | `AUTH_DISPLAY_NAME` | Email copy; login UI title if theme file omits `title` (default `Plat5`) |
-| `AUTH_THEME_FILE` | Optional OpenAuth Theme JSON path. Omit = bundled light theme |
+| `AUTH_THEME_FILE` | Optional Theme JSON path. Omit = bundled Plat5 theme |
 | `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` | Password challenge email. All three required to send; otherwise sending a code fails, unless `AUTH_DEV_MODE=true` logs it |
 | `AUTH_DEV_MODE` | Exactly `true` enables the dev-only conveniences: `POST /dev/token` mint (any email → valid token) and logging login codes when SMTP is incomplete. Off otherwise. Never in production |
 | `OTEL_*` | Telemetry: [`../docs/telemetry.md`](../docs/telemetry.md). Standard OpenTelemetry variables; an invalid value stops the issuer at boot |

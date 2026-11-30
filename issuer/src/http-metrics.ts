@@ -17,6 +17,11 @@ const httpRequestDuration = meter.createHistogram("http_request_duration_seconds
 /** Exact paths the issuer actually serves. Anything else is scanner noise. */
 const EXACT_ROUTES = new Set([
   "/authorize",
+  "/login",
+  "/register",
+  "/register/verify",
+  "/reset",
+  "/reset/verify",
   "/token",
   "/dev/token",
   "/static/wordmark.svg",
@@ -27,19 +32,16 @@ const EXACT_ROUTES = new Set([
   "/.well-known/oauth-authorization-server",
 ]);
 
-const PROVIDER_ROUTE = /^\/([a-z]+)\/(authorize|callback|verify|register|change)$/;
+const INVITE_ROUTE = /^\/invite\/[A-Za-z0-9_-]{16,128}$/;
 
 /** Low-cardinality route label. Unknown paths are one series, not one per probe. */
 export function normalizeRoute(pathname: string): string {
   if (EXACT_ROUTES.has(pathname)) {
     return pathname;
   }
-
-  const providerMatch = pathname.match(PROVIDER_ROUTE);
-  if (providerMatch) {
-    return `/{provider}/${providerMatch[2]}`;
+  if (INVITE_ROUTE.test(pathname)) {
+    return "/invite/{token}";
   }
-
   return "unmatched";
 }
 

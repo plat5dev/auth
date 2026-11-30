@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MemoryStorage } from "@openauthjs/openauth/storage/memory";
-import { Storage } from "@openauthjs/openauth/storage/storage";
-import { ScryptHasher } from "@openauthjs/openauth/provider/password";
+import { verifyPassword } from "./crypto.ts";
 import {
   type AuthInviteRow,
   type InviteRepo,
@@ -10,6 +8,7 @@ import {
   hashInviteToken,
   parseTtlMs,
 } from "./invites.ts";
+import { MemoryOAuthStore } from "./oauth/store.ts";
 
 function makeMemoryInvites(seed: Array<{ token: string; email: string | null; expired?: boolean }>) {
   const map = new Map<string, AuthInviteRow>();
@@ -49,15 +48,15 @@ describe("invites flow", () => {
     expect(() => parseTtlMs("forever")).toThrow();
   });
 
-  test("single-use invite creates scrypt password login and rejects second redemption", async () => {
+  test("single-use invite creates argon2id password login and rejects second redemption", async () => {
     const token = generateInviteToken();
     const invites = makeMemoryInvites([{ token, email: "wife@yabro.io" }]);
-    const storage = MemoryStorage();
+    const store = new MemoryOAuthStore();
     const createdUsers: Array<{ provider: string; identifier: string }> = [];
 
     const handleInvite = createInviteHandler({
       invites,
-      storage,
+      credentials: store,
       users: {
         async getOrCreateUser(provider, identifier) {
           createdUsers.push({ provider, identifier });
@@ -68,7 +67,6 @@ describe("invites flow", () => {
       appUrl: "https://yabro.io",
     });
 
-    // GET renders locked email form
     const getRes = await handleInvite(
       new Request(`https://auth.yabro.io/invite/${token}`),
       token,
@@ -79,7 +77,6 @@ describe("invites flow", () => {
     expect(getHtml).toContain("wife@yabro.io");
     expect(getHtml).toContain("readonly");
 
-    // POST with mismatched passwords returns 400 and does NOT consume invite
     const badRes = await handleInvite(
       new Request(`https://auth.yabro.io/invite/${token}`, {
         method: "POST",
@@ -95,7 +92,6 @@ describe("invites flow", () => {
     expect(badRes.status).toBe(400);
     expect(await invites.findValid(token)).not.toBeNull();
 
-    // Valid POST consumes invite, ignores spoofed email in favor of locked email, stores scrypt hash
     const okRes = await handleInvite(
       new Request(`https://auth.yabro.io/invite/${token}`, {
         method: "POST",
@@ -115,11 +111,10 @@ describe("invites flow", () => {
 
     expect(createdUsers).toEqual([{ provider: "password", identifier: "wife@yabro.io" }]);
 
-    const storedHash = await Storage.get(storage, ["email", "wife@yabro.io", "password"]);
-    expect(storedHash).toBeDefined();
-    expect(await ScryptHasher().verify("supersecretpassword", storedHash as any)).toBe(true);
+    const storedHash = await store.getPasswordHash("wife@yabro.io");
+    expect(storedHash).toBeTruthy();
+    expect(await verifyPassword("supersecretpassword", storedHash!)).toBe(true);
 
-    // Second redemption fails with 410 Gone
     const replayRes = await handleInvite(
       new Request(`https://auth.yabro.io/invite/${token}`),
       token,
@@ -133,7 +128,7 @@ describe("invites flow", () => {
     const invites = makeMemoryInvites([{ token: expiredToken, email: null, expired: true }]);
     const handleInvite = createInviteHandler({
       invites,
-      storage: MemoryStorage(),
+      credentials: new MemoryOAuthStore(),
       users: { async getOrCreateUser() { return "x"; } },
       displayName: "FamJam",
     });

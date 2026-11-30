@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import { ScryptHasher } from "@openauthjs/openauth/provider/password";
-import { Storage, type StorageAdapter } from "@openauthjs/openauth/storage/storage";
 import { ulid } from "ulid";
+import { hashPassword } from "./crypto.ts";
 import type { Sql } from "./db/pool.ts";
 import type { UsersStore } from "./db/users.ts";
+import type { PasswordCredentialsRepo } from "./oauth/store.ts";
+import type { Theme } from "./theme.ts";
+import { escapeHtml, renderAuthPage } from "./ui.ts";
 
 export interface AuthInviteRow {
   id: string;
@@ -133,138 +135,9 @@ export class InvitesStore implements InviteRepo {
   }
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function renderPage(opts: { title: string; displayName: string; body: string }): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(opts.title)} · ${escapeHtml(opts.displayName)}</title>
-  <link rel="icon" href="/static/favicon.svg" />
-  <style>
-    @font-face {
-      font-family: "Inter Variable";
-      src: url("/static/inter-latin.woff2") format("woff2-variations");
-      font-weight: 100 900;
-      font-display: swap;
-    }
-    :root {
-      color-scheme: light dark;
-      --bg: #f2f2ef;
-      --card: #fafaf8;
-      --field: #ffffff;
-      --ink: #0f1013;
-      --muted: #5a5d64;
-      --rule: #dadad5;
-      --accent: #2b33f5;
-      --accent-hover: #1e25d6;
-      --danger: #c93636;
-      --danger-bg: rgba(201,54,54,0.09);
-      --ok: #1f7a4d;
-      --ok-bg: rgba(31,122,77,0.1);
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0f1013;
-        --card: #16171b;
-        --field: #0f1013;
-        --ink: #f2f2ef;
-        --muted: #9a9ca2;
-        --rule: #2a2c31;
-        --accent: #4a52ff;
-        --accent-hover: #6269ff;
-        --danger: #ff6b6b;
-        --danger-bg: rgba(255,107,107,0.12);
-        --ok: #4cc38a;
-        --ok-bg: rgba(76,195,138,0.12);
-      }
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 1.5rem;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: "Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif;
-    }
-    main {
-      width: min(25rem, 100%);
-      background: var(--card);
-      border: 1px solid var(--rule);
-      border-radius: 0.75rem;
-      padding: 1.75rem;
-    }
-    h1 { margin: 0 0 0.35rem; font-size: 1.2rem; font-weight: 600; letter-spacing: -0.01em; }
-    p { margin: 0 0 1.25rem; font-size: 0.875rem; line-height: 1.5; color: var(--muted); }
-    label { display: block; margin-bottom: 0.9rem; font-size: 0.8rem; font-weight: 500; }
-    input {
-      display: block;
-      width: 100%;
-      margin-top: 0.35rem;
-      padding: 0.6rem 0.75rem;
-      font: inherit;
-      font-size: 0.9rem;
-      color: var(--ink);
-      background: var(--field);
-      border: 1px solid var(--rule);
-      border-radius: 0.45rem;
-    }
-    input[readonly] { opacity: 0.75; cursor: not-allowed; }
-    button, a.btn {
-      display: inline-flex;
-      width: 100%;
-      justify-content: center;
-      align-items: center;
-      padding: 0.65rem 1rem;
-      font: inherit;
-      font-size: 0.9rem;
-      font-weight: 600;
-      color: #fff;
-      background: var(--accent);
-      border: 0;
-      border-radius: 0.45rem;
-      cursor: pointer;
-      text-decoration: none;
-    }
-    button:hover, a.btn:hover { background: var(--accent-hover); }
-    .err {
-      margin-bottom: 1rem;
-      padding: 0.65rem 0.75rem;
-      border-radius: 0.45rem;
-      font-size: 0.825rem;
-      color: var(--danger);
-      background: var(--danger-bg);
-    }
-    .ok {
-      margin-bottom: 1.25rem;
-      padding: 0.75rem;
-      border-radius: 0.45rem;
-      font-size: 0.875rem;
-      color: var(--ok);
-      background: var(--ok-bg);
-    }
-  </style>
-</head>
-<body>
-  <main>${opts.body}</main>
-</body>
-</html>`;
-}
-
 function renderInviteForm(opts: {
   displayName: string;
+  theme?: Theme;
   lockedEmail: string | null;
   emailValue: string;
   error?: string;
@@ -291,20 +164,24 @@ function renderInviteForm(opts: {
       <button type="submit">Create account</button>
     </form>
   `;
-  return renderPage({ title: "Accept Invite", displayName: opts.displayName, body });
+  return renderAuthPage({
+    title: "Accept Invite",
+    displayName: opts.displayName,
+    theme: opts.theme,
+    body,
+  });
 }
 
 export interface InviteHandlerDeps {
   invites: InviteRepo;
-  storage: StorageAdapter;
+  credentials: Pick<PasswordCredentialsRepo, "setPassword">;
   users: Pick<UsersStore, "getOrCreateUser">;
   displayName: string;
+  theme?: Theme;
   appUrl?: string | null;
 }
 
 export function createInviteHandler(deps: InviteHandlerDeps) {
-  const hasher = ScryptHasher();
-
   return async (request: Request, token: string, requestId: string): Promise<Response> => {
     const htmlHeaders = {
       "Content-Type": "text/html; charset=utf-8",
@@ -314,9 +191,10 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
 
     const invalidResponse = () =>
       new Response(
-        renderPage({
+        renderAuthPage({
           title: "Invalid Invite",
           displayName: deps.displayName,
+          theme: deps.theme,
           body: `<h1>Invite link unavailable</h1>
                  <p>This invite link is invalid, has already been used, or has expired. Ask an administrator for a new one.</p>`,
         }),
@@ -329,6 +207,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
       return new Response(
         renderInviteForm({
           displayName: deps.displayName,
+          theme: deps.theme,
           lockedEmail: invite.email,
           emailValue: invite.email ?? "",
         }),
@@ -351,6 +230,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
         return new Response(
           renderInviteForm({
             displayName: deps.displayName,
+            theme: deps.theme,
             lockedEmail: invite.email,
             emailValue: submittedEmail,
             error: "Please enter a valid email address.",
@@ -363,6 +243,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
         return new Response(
           renderInviteForm({
             displayName: deps.displayName,
+            theme: deps.theme,
             lockedEmail: invite.email,
             emailValue: email,
             error: "Password must be at least 8 characters.",
@@ -375,6 +256,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
         return new Response(
           renderInviteForm({
             displayName: deps.displayName,
+            theme: deps.theme,
             lockedEmail: invite.email,
             emailValue: email,
             error: "Passwords do not match.",
@@ -387,17 +269,18 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
       const consumed = await deps.invites.consume(token);
       if (!consumed) return invalidResponse();
 
-      const hash = await hasher.hash(password);
-      await Storage.set(deps.storage, ["email", email, "password"], hash);
+      const hash = await hashPassword(password);
+      await deps.credentials.setPassword(email, hash);
       await deps.users.getOrCreateUser("password", email);
 
       const continueLink = deps.appUrl
         ? `<a class="btn" href="${escapeHtml(deps.appUrl)}">Continue to ${escapeHtml(deps.displayName)}</a>`
         : "";
       return new Response(
-        renderPage({
+        renderAuthPage({
           title: "Account Created",
           displayName: deps.displayName,
+          theme: deps.theme,
           body: `<h1>Account ready</h1>
                  <div class="ok">Your account for <strong>${escapeHtml(email)}</strong> is active. You can now sign in with your password.</div>
                  ${continueLink}`,
