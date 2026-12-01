@@ -14,20 +14,21 @@ export function buildHtmlSecurityHeaders(opts?: {
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": `${BASE_CSP_PREFIX}; form-action ${formAction}; frame-ancestors 'none'`,
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
   };
 }
 
 export const HTML_SECURITY_HEADERS: Record<string, string> = buildHtmlSecurityHeaders();
 
 /**
- * Rejects browser cross-origin POSTs when `Sec-Fetch-Site` or `Origin` is present.
+ * Rejects browser cross-origin POSTs using `Sec-Fetch-Site` when present,
+ * falling back to `Origin` when `Sec-Fetch-Site` is absent.
  * Requests without either header (e.g. non-browser clients) are allowed.
  */
 export function isCrossOriginPost(request: Request, publicIssuerUrl?: URL | null): boolean {
   const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
-  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
-    return true;
+  if (secFetchSite) {
+    return secFetchSite !== "same-origin" && secFetchSite !== "none";
   }
 
   const origin = request.headers.get("Origin")?.trim();

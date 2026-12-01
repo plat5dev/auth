@@ -250,7 +250,7 @@ describe("invites flow", () => {
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get("X-Frame-Options")).toBe("DENY");
     expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
-    expect(getRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(getRes.headers.get("Referrer-Policy")).toBe("same-origin");
     expect(getRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
     expect(getRes.headers.get("Content-Security-Policy")).toContain("form-action 'self';");
 

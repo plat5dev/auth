@@ -854,7 +854,7 @@ describe("native OAuth 2.0 + password auth handler", () => {
     expect(loginGet.status).toBe(200);
     expect(loginGet.headers.get("X-Frame-Options")).toBe("DENY");
     expect(loginGet.headers.get("X-Content-Type-Options")).toBe("nosniff");
-    expect(loginGet.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(loginGet.headers.get("Referrer-Policy")).toBe("same-origin");
     expect(loginGet.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
     expect(loginGet.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
 
