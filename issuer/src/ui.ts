@@ -1,5 +1,37 @@
 import type { ColorScheme, Theme } from "./theme.ts";
 
+export const HTML_SECURITY_HEADERS: Record<string, string> = {
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
+/**
+ * Rejects browser cross-origin POSTs when `Sec-Fetch-Site` or `Origin` is present.
+ * Requests without either header (e.g. non-browser clients) are allowed.
+ */
+export function isCrossOriginPost(request: Request, publicIssuerUrl?: URL | null): boolean {
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return true;
+  }
+
+  const origin = request.headers.get("Origin")?.trim();
+  if (origin) {
+    const allowedOrigins = new Set<string>([new URL(request.url).origin]);
+    if (publicIssuerUrl) {
+      allowedOrigins.add(publicIssuerUrl.origin);
+    }
+    if (!allowedOrigins.has(origin)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")

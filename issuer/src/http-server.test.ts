@@ -84,6 +84,22 @@ describe("served", () => {
     expect(lines[0]).toMatchObject({ level: "info", route: "unmatched", status: 404 });
   });
 
+  test("invite path redacts the secret token from OTel url.path and logs", async () => {
+    const secretToken = "SuperSecretInviteTokenValue1234567890";
+    await served(
+      new Request(`http://localhost:5401/invite/${secretToken}`),
+      "req-inv",
+      ok(200),
+      failed,
+    );
+    const [span] = exporter.getFinishedSpans();
+    expect(span?.name).toBe("GET /invite/{token}");
+    expect(span?.attributes["http.route"]).toBe("/invite/{token}");
+    expect(span?.attributes["url.path"]).toBe("/invite/{token}");
+    expect(JSON.stringify(span?.attributes)).not.toContain(secretToken);
+    expect(JSON.stringify(lines)).not.toContain(secretToken);
+  });
+
   test("a 5xx response: error.type and Error status without a description, an error line", async () => {
     await served(new Request("http://localhost:5401/token", { method: "POST" }), "r", ok(503), failed);
     const [span] = exporter.getFinishedSpans();

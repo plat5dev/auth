@@ -52,19 +52,33 @@ async function generateEs256Key(): Promise<{
   return { kid, alg: SIGNING_ALG, publicJwk, privateJwk, privateKey };
 }
 
+const ACTIVE_KEY_CACHE_TTL_MS = 60_000;
+const JWKS_CACHE_TTL_MS = 60_000;
+
 export class PostgresSigningKeyStore implements SigningKeyStore {
-  private cachedActive: ActiveSigningKey | null = null;
+  private cachedActive: { key: ActiveSigningKey; expiresAt: number } | null = null;
+  private cachedJwks: { jwks: { keys: JWK[] }; expiresAt: number } | null = null;
   private inflight: Promise<ActiveSigningKey> | null = null;
 
-  constructor(private readonly sql: Sql) {}
+  constructor(
+    private readonly sql: Sql,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
 
   async getActiveKey(): Promise<ActiveSigningKey> {
-    if (this.cachedActive) return this.cachedActive;
+    if (this.cachedActive && this.now() < this.cachedActive.expiresAt) {
+      return this.cachedActive.key;
+    }
     if (this.inflight) return this.inflight;
     this.inflight = this.loadOrCreateActive().finally(() => {
       this.inflight = null;
     });
     return this.inflight;
+  }
+
+  private setActiveCache(key: ActiveSigningKey): ActiveSigningKey {
+    this.cachedActive = { key, expiresAt: this.now() + ACTIVE_KEY_CACHE_TTL_MS };
+    return key;
   }
 
   private async loadOrCreateActive(): Promise<ActiveSigningKey> {
@@ -80,8 +94,7 @@ export class PostgresSigningKeyStore implements SigningKeyStore {
       const pub = normalizeJwk(row.public_jwk);
       const priv = normalizeJwk(row.private_jwk);
       const privateKey = await importJWK(priv, row.alg);
-      this.cachedActive = { kid: row.kid, alg: row.alg, privateKey, publicJwk: pub };
-      return this.cachedActive;
+      return this.setActiveCache({ kid: row.kid, alg: row.alg, privateKey, publicJwk: pub });
     }
 
     const generated = await generateEs256Key();
@@ -110,31 +123,36 @@ export class PostgresSigningKeyStore implements SigningKeyStore {
       return null;
     });
 
+    this.cachedJwks = null;
+
     if (row) {
       const pub = normalizeJwk(row.public_jwk);
       const priv = normalizeJwk(row.private_jwk);
       const privateKey = await importJWK(priv, row.alg);
-      this.cachedActive = { kid: row.kid, alg: row.alg, privateKey, publicJwk: pub };
-      return this.cachedActive;
+      return this.setActiveCache({ kid: row.kid, alg: row.alg, privateKey, publicJwk: pub });
     }
 
-    this.cachedActive = {
+    return this.setActiveCache({
       kid: generated.kid,
       alg: generated.alg,
       privateKey: generated.privateKey,
       publicJwk: generated.publicJwk,
-    };
-    return this.cachedActive;
+    });
   }
 
   async getPublicJwks(): Promise<{ keys: JWK[] }> {
+    if (this.cachedJwks && this.now() < this.cachedJwks.expiresAt) {
+      return this.cachedJwks.jwks;
+    }
     await this.getActiveKey();
     const rows = await this.sql<{ public_jwk: JWK | string }[]>`
       SELECT public_jwk
       FROM signing_keys
       ORDER BY created_at DESC
     `;
-    return { keys: rows.map((r) => normalizeJwk(r.public_jwk)) };
+    const jwks = { keys: rows.map((r) => normalizeJwk(r.public_jwk)) };
+    this.cachedJwks = { jwks, expiresAt: this.now() + JWKS_CACHE_TTL_MS };
+    return jwks;
   }
 }
 
@@ -167,7 +185,6 @@ export interface SignAccessTokenInput {
   subject: string;
   audience: string;
   email?: string;
-  scope?: string | null;
   ttlSeconds?: number;
 }
 
@@ -179,7 +196,6 @@ export interface SignAccessTokenInput {
 export async function signAccessToken(input: SignAccessTokenInput): Promise<string> {
   const payload: Record<string, unknown> = {};
   if (input.email) payload.email = input.email;
-  if (input.scope) payload.scope = input.scope;
 
   const ttl = input.ttlSeconds ?? ACCESS_TOKEN_TTL_SECS;
   return new SignJWT(payload)

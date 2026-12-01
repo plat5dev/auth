@@ -176,6 +176,7 @@ const handleInvite = createInviteHandler({
   displayName,
   theme,
   appUrl: allowedOrigins[0] ?? null,
+  publicIssuerUrl,
 });
 
 const handleOAuth = createOAuthHandler({
@@ -294,9 +295,19 @@ function applyCors(response: Response, request: Request, requestId: string): Res
   });
 }
 
-async function handleRequest(request: Request): Promise<Response> {
+async function handleRequest(request: Request, bunServer?: unknown): Promise<Response> {
   const requestId = resolveRequestId(request.headers.get("X-Request-ID"));
   const url = new URL(request.url);
+  const directIp =
+    bunServer &&
+    typeof bunServer === "object" &&
+    "requestIP" in bunServer &&
+    typeof (bunServer as { requestIP?: (req: Request) => { address?: string } | null }).requestIP ===
+      "function"
+      ? (bunServer as { requestIP: (req: Request) => { address?: string } | null }).requestIP(
+          request,
+        )?.address
+      : undefined;
 
   if (request.method === "OPTIONS") {
     const headers = new Headers(getCorsHeaders(request));
@@ -338,7 +349,7 @@ async function handleRequest(request: Request): Promise<Response> {
   return served(
     request,
     requestId,
-    async () => applyCors(await handleOAuth(request, requestId), request, requestId),
+    async () => applyCors(await handleOAuth(request, requestId, directIp), request, requestId),
     (error) => fallbackErrorResponse(error, requestId, getCorsHeaders(request)),
   );
 }
@@ -351,6 +362,7 @@ const healthServer = startHealthServer(internalPort, {
 const port = envPort("PORT", 5000);
 const server = Bun.serve({
   port,
+  maxRequestBodySize: 64 * 1024,
   fetch: withHttpMetrics(handleRequest),
 });
 

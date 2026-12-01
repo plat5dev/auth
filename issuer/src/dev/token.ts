@@ -8,7 +8,7 @@ export type DevTokenDeps = {
   keys: SigningKeyStore;
   users: Pick<UsersStore, "getOrCreateUser">;
   allowedClients: string[];
-  /** Optional AUTH_ALLOWED_AUDIENCES restriction (empty = unrestricted). */
+  /** Optional AUTH_ALLOWED_AUDIENCES restriction (empty = audience must be omitted or match client_id). */
   allowedAudiences?: string[];
   /** Identity provider label stored on the user row (matches password flow). */
   provider?: string;
@@ -19,6 +19,8 @@ function json(status: number, body: unknown, requestId: string): Response {
     status,
     headers: {
       "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      Pragma: "no-cache",
       "X-Request-ID": requestId,
     },
   });
@@ -98,13 +100,14 @@ export async function handleDevToken(
     typeof (body as { client_id: unknown }).client_id === "string"
       ? (body as { client_id: string }).client_id.trim()
       : (deps.allowedClients[0] ?? "plat5");
-  const audienceRaw =
+  const audienceField =
     typeof body === "object" &&
     body !== null &&
     "audience" in body &&
     typeof (body as { audience: unknown }).audience === "string"
       ? (body as { audience: string }).audience.trim()
-      : clientIdRaw;
+      : "";
+  const audienceRaw = audienceField || clientIdRaw;
 
   if (!email || !email.includes("@")) {
     return json(
@@ -143,7 +146,23 @@ export async function handleDevToken(
   }
 
   const allowedAudiences = deps.allowedAudiences ?? [];
-  if (allowedAudiences.length > 0 && !allowedAudiences.includes(audienceRaw)) {
+  if (allowedAudiences.length === 0) {
+    if (audienceRaw !== clientIdRaw) {
+      return json(
+        422,
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "VALIDATION_ERROR",
+            message: `audience not allowed: ${audienceRaw} (must match client_id ${clientIdRaw} when AUTH_ALLOWED_AUDIENCES is empty)`,
+            request_id: requestId,
+            details: null,
+          },
+        },
+        requestId,
+      );
+    }
+  } else if (!allowedAudiences.includes(audienceRaw)) {
     return json(
       422,
       {

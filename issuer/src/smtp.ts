@@ -52,15 +52,13 @@ export function validateSmtpStartup(
   }
 }
 
-export function getSmtpTransporter() {
-  if (smtpTransporter) {
-    return smtpTransporter;
-  }
-
-  const host = process.env.SMTP_HOST?.trim();
-  const port = parseSmtpPort(process.env.SMTP_PORT);
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS;
+export function buildSmtpTransportOptions(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const host = env.SMTP_HOST?.trim();
+  const port = parseSmtpPort(env.SMTP_PORT);
+  const user = env.SMTP_USER?.trim();
+  const pass = env.SMTP_PASS;
 
   if (!host) {
     throw new ConfigError("SMTP_HOST must be set to send email codes");
@@ -69,12 +67,13 @@ export function getSmtpTransporter() {
     throw new ConfigError("SMTP_USER and SMTP_PASS must be set to send email codes");
   }
 
-  const tlsInsecure = parseStrictBool("SMTP_TLS_INSECURE", process.env);
+  const tlsInsecure = parseStrictBool("SMTP_TLS_INSECURE", env);
 
-  smtpTransporter = nodemailer.createTransport({
+  return {
     host,
     port,
     secure: port === 465,
+    ...(port !== 465 ? { requireTLS: !tlsInsecure } : {}),
     connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
     greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
     socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
@@ -85,9 +84,18 @@ export function getSmtpTransporter() {
     tls: {
       rejectUnauthorized: !tlsInsecure,
     },
-  });
+  };
+}
 
-  logger.info("SMTP transport configured", { host, port });
+export function getSmtpTransporter() {
+  if (smtpTransporter) {
+    return smtpTransporter;
+  }
+
+  const options = buildSmtpTransportOptions(process.env);
+  smtpTransporter = nodemailer.createTransport(options);
+
+  logger.info("SMTP transport configured", { host: options.host, port: options.port });
   return smtpTransporter;
 }
 

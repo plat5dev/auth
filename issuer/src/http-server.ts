@@ -28,6 +28,7 @@ export function served(
   const method = request.method;
   const route = normalizeRoute(url.pathname);
   const matched = route !== "unmatched";
+  const safePath = route === "/invite/{token}" ? route : url.pathname;
   const parent = propagation.extract(context.active(), request.headers, headerGetter);
   const query = url.search.slice(1);
 
@@ -37,7 +38,7 @@ export function served(
       kind: SpanKind.SERVER,
       attributes: {
         "http.request.method": method,
-        "url.path": url.pathname,
+        "url.path": safePath,
         "url.scheme": url.protocol.slice(0, -1),
         ...(query ? { "url.query": redactQuery(query) } : {}),
         ...(matched ? { "http.route": route } : {}),

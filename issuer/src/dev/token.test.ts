@@ -128,4 +128,35 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
       "client_id not allowed: plat5 (allowed: operator-console, cli)",
     );
   });
+
+  test("restricts arbitrary audience when AUTH_ALLOWED_AUDIENCES is empty and sets no-store headers", async () => {
+    const handler = createDevTokenHandler({ AUTH_DEV_MODE: "true" }, deps());
+    expect(handler).not.toBeNull();
+
+    // Audience differing from client_id is rejected when allowedAudiences is empty.
+    const badAud = await handler!(
+      new Request("http://127.0.0.1:5000/dev/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "op@plat5.test", audience: "other-service" }),
+      }),
+      "req-empty-aud-bad",
+    );
+    expect(badAud.status).toBe(422);
+    expect(badAud.headers.get("Cache-Control")).toBe("no-store");
+    expect(badAud.headers.get("Pragma")).toBe("no-cache");
+
+    // Audience matching client_id succeeds with no-store headers.
+    const okAud = await handler!(
+      new Request("http://127.0.0.1:5000/dev/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "op@plat5.test", audience: "plat5" }),
+      }),
+      "req-empty-aud-ok",
+    );
+    expect(okAud.status).toBe(200);
+    expect(okAud.headers.get("Cache-Control")).toBe("no-store");
+    expect(okAud.headers.get("Pragma")).toBe("no-cache");
+  });
 });

@@ -1,5 +1,8 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 
+export const MIN_PASSWORD_LENGTH = 8;
+export const MAX_PASSWORD_LENGTH = 512;
+
 /** Hash a password with Bun's native Argon2id implementation. */
 export async function hashPassword(password: string): Promise<string> {
   return Bun.password.hash(password, { algorithm: "argon2id" });
@@ -36,9 +39,18 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ha, hb);
 }
 
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+
+/** Validate an S256 PKCE code_challenge (43 base64url characters, RFC 7636). */
+export function isValidPkceChallenge(challenge: string): boolean {
+  return PKCE_CHALLENGE_RE.test(challenge);
+}
+
 /** Verify a PKCE S256 code_verifier against its stored code_challenge (RFC 7636). */
 export function verifyPkceS256(verifier: string, challenge: string): boolean {
-  if (verifier.length < 43 || verifier.length > 128) return false;
+  if (!PKCE_VERIFIER_RE.test(verifier)) return false;
+  if (!PKCE_CHALLENGE_RE.test(challenge)) return false;
   const computed = createHash("sha256").update(verifier, "ascii").digest("base64url");
   return constantTimeEqual(computed, challenge);
 }

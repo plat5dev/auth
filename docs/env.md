@@ -12,7 +12,7 @@ For Plat5 Auth, an optional reference OAuth 2.0 issuer of signed JWT access toke
 | `PUBLIC_ISSUER_URL` | Pins JWT `iss` and RFC 8414 authorization server metadata to this origin. Also used by `POST /dev/token` when enabled. Set this when the request origin is the container hostname, otherwise `iss` is the container origin and relying-party `AUTH_ISSUER` checks 401. | Optional (required in prod compose); must be `http://` or `https://` when set; trailing slash stripped |
 | `AUTH_ALLOWED_CLIENTS` | OAuth client IDs (comma-separated) | `plat5` |
 | `AUTH_ALLOWED_REDIRECT_URIS` | Redirect URI allowlist | Empty (deny all `/authorize`); explicit opt-in required. Dev compose defaults to `http://localhost:5173/callback`; required in prod compose. |
-| `AUTH_ALLOWED_AUDIENCES` | Audience allowlist checked on `/authorize` | Empty = any audience. Non-empty = `audience` required and must match |
+| `AUTH_ALLOWED_AUDIENCES` | Audience allowlist checked on `/authorize` and `/dev/token` | Empty = `audience` must be omitted or match `client_id`. Non-empty = `audience` required and must match |
 | `AUTH_ALLOWED_ORIGINS` | Browser CORS origins | Empty (no CORS headers) |
 | `AUTH_DISPLAY_NAME` | Password-challenge email copy, and login UI title when `AUTH_THEME_FILE` omits `title` | `Plat5` |
 | `AUTH_THEME_FILE` | Optional path to a Theme JSON object (`title`, `favicon`, `logo`, `background`, `primary`, `font`, `radius`, `css`). Omit = the bundled Plat5 theme (paper and ink, the blue bar, light or dark from the system). The issuer serves `/static/wordmark.svg`, `/static/wordmark-dark.svg`, `/static/favicon.svg`, and `/static/inter-latin.woff2` for any theme to use. Missing file or invalid JSON fails startup. | unset |

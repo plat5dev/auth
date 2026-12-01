@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { ConfigError } from "./errors.ts";
-import { getSmtpFrom, parseSmtpPort } from "./smtp.ts";
+import { buildSmtpTransportOptions, getSmtpFrom, parseSmtpPort } from "./smtp.ts";
 
 const savedFrom = process.env.SMTP_FROM;
 
@@ -36,5 +36,31 @@ describe("SMTP env edge cases", () => {
 
     process.env.SMTP_FROM = "  auth@example.com  ";
     expect(getSmtpFrom()).toBe("auth@example.com");
+  });
+
+  test("buildSmtpTransportOptions sets requireTLS on STARTTLS ports unless SMTP_TLS_INSECURE=true", () => {
+    const base = {
+      SMTP_HOST: "smtp.example.com",
+      SMTP_USER: "user",
+      SMTP_PASS: "pass",
+    };
+
+    const startTls = buildSmtpTransportOptions({ ...base, SMTP_PORT: "587" });
+    expect(startTls.secure).toBe(false);
+    expect(startTls.requireTLS).toBe(true);
+    expect(startTls.tls.rejectUnauthorized).toBe(true);
+
+    const insecure = buildSmtpTransportOptions({
+      ...base,
+      SMTP_PORT: "587",
+      SMTP_TLS_INSECURE: "true",
+    });
+    expect(insecure.secure).toBe(false);
+    expect(insecure.requireTLS).toBe(false);
+    expect(insecure.tls.rejectUnauthorized).toBe(false);
+
+    const implicitTls = buildSmtpTransportOptions({ ...base, SMTP_PORT: "465" });
+    expect(implicitTls.secure).toBe(true);
+    expect("requireTLS" in implicitTls).toBe(false);
   });
 });

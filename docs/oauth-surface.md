@@ -40,7 +40,7 @@ Operators set client IDs to match whatever audience / client their API gateway e
 ## Auth flows
 
 - Password codes via email when `SMTP_*` is set (BYO SMTP); codes are logged only when `AUTH_DEV_MODE=true`
-- OAuth 2.0 authorization code + PKCE (`S256`) and rotating refresh tokens with family reuse detection
+- OAuth 2.0 authorization code + mandatory PKCE (`code_challenge` + `code_challenge_method=S256`, RFC 7636) and rotating refresh tokens with family reuse detection. Requests to `/authorize` without a valid 43-character base64url `S256` `code_challenge` are rejected with `400 invalid_request`; `/token` requires a matching RFC 7636 `code_verifier`. Any `scope` query parameter on `/authorize` is ignored and never emitted in tokens.
 - Default first UI after `/authorize` is password **login** (`/login`). Add `prompt=create` to land on **register** (`/register`) instead (e.g. a "Create account" button). Allow-check and the authorization session cookie are unchanged. Only `create` is honored; other `prompt` values are ignored. `none` / `login` / `consent` are not implemented. Do not send users to `/register` directly — that requires an active authorization session from `/authorize`.
 
 ## Dev-only token mint
@@ -58,6 +58,7 @@ Content-Type: application/json
 |-------|----------|--------|
 | `email` | yes | Lowercased; `getOrCreateUser(password, email)` → stable ULID |
 | `client_id` | no | Defaults to the first entry in `AUTH_ALLOWED_CLIENTS`; must be in `AUTH_ALLOWED_CLIENTS` |
+| `audience` | no | Defaults to `client_id`. When `AUTH_ALLOWED_AUDIENCES` is empty, must match `client_id`; when non-empty, must be in `AUTH_ALLOWED_AUDIENCES` |
 
 Other fields, `name` among them, are ignored.
 

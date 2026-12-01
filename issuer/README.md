@@ -46,7 +46,7 @@ User ids are **ULID** stored directly in the standard JWT `sub` claim (plus top-
 | `INTERNAL_PORT` | Health + `/metrics` (default `5001`) |
 | `AUTH_ALLOWED_CLIENTS` | OAuth client IDs (default `plat5`) |
 | `AUTH_ALLOWED_REDIRECT_URIS` | Redirect URIs |
-| `AUTH_ALLOWED_AUDIENCES` | Optional audience allowlist (empty = any) |
+| `AUTH_ALLOWED_AUDIENCES` | Optional audience allowlist (empty = omitted or `client_id` only) |
 | `AUTH_ALLOWED_ORIGINS` | Browser CORS origins |
 | `AUTH_DISPLAY_NAME` | Email copy; login UI title if theme file omits `title` (default `Plat5`) |
 | `AUTH_THEME_FILE` | Optional Theme JSON path. Omit = bundled Plat5 theme |

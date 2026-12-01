@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { verifyPassword } from "./crypto.ts";
+import { hashPassword, verifyPassword } from "./crypto.ts";
 import {
   type AuthInviteRow,
   type InviteRepo,
@@ -146,5 +146,146 @@ describe("invites flow", () => {
       "req-404",
     );
     expect(res2.status).toBe(410);
+  });
+
+  test("unlocked invite cannot overwrite an existing account and stays unconsumed on 409", async () => {
+    const token = generateInviteToken();
+    const invites = makeMemoryInvites([{ token, email: null }]);
+    const store = new MemoryOAuthStore();
+    const originalHash = await hashPassword("victim-original-password");
+    await store.setPassword("victim@yabro.io", originalHash);
+
+    const handleInvite = createInviteHandler({
+      invites,
+      credentials: store,
+      users: { async getOrCreateUser() { return "01TESTUSER"; } },
+      displayName: "FamJam",
+    });
+
+    const hijackRes = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`, {
+        method: "POST",
+        body: new URLSearchParams({
+          email: "Victim@Yabro.io",
+          password: "attacker-new-password",
+          confirm: "attacker-new-password",
+        }).toString(),
+      }),
+      token,
+      "req-hijack",
+    );
+    expect(hijackRes.status).toBe(409);
+    expect(await hijackRes.text()).toContain("already exists");
+
+    // Victim's password is untouched.
+    const stillHash = await store.getPasswordHash("victim@yabro.io");
+    expect(stillHash).toBe(originalHash);
+    expect(await verifyPassword("victim-original-password", stillHash!)).toBe(true);
+
+    // Open invite was NOT consumed by the 409 and can still onboard a new user.
+    expect(await invites.findValid(token)).not.toBeNull();
+    const validRes = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`, {
+        method: "POST",
+        body: new URLSearchParams({
+          email: "newuser@yabro.io",
+          password: "brand-new-password",
+          confirm: "brand-new-password",
+        }).toString(),
+      }),
+      token,
+      "req-new",
+    );
+    expect(validRes.status).toBe(200);
+    expect(await invites.findValid(token)).toBeNull();
+  });
+
+  test("email-locked invite for existing account returns 409 without overwriting password", async () => {
+    const token = generateInviteToken();
+    const invites = makeMemoryInvites([{ token, email: "existing@yabro.io" }]);
+    const store = new MemoryOAuthStore();
+    const originalHash = await hashPassword("original-secret-pass");
+    await store.setPassword("existing@yabro.io", originalHash);
+
+    const handleInvite = createInviteHandler({
+      invites,
+      credentials: store,
+      users: { async getOrCreateUser() { return "01TESTUSER"; } },
+      displayName: "FamJam",
+    });
+
+    const res = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`, {
+        method: "POST",
+        body: new URLSearchParams({
+          email: "existing@yabro.io",
+          password: "overwritten-pass",
+          confirm: "overwritten-pass",
+        }).toString(),
+      }),
+      token,
+      "req-locked-conflict",
+    );
+    expect(res.status).toBe(409);
+    expect(await store.getPasswordHash("existing@yabro.io")).toBe(originalHash);
+    expect(await invites.findValid(token)).not.toBeNull();
+  });
+
+  test("invite responses include security headers, reject cross-origin POSTs, and cap password length", async () => {
+    const token = generateInviteToken();
+    const invites = makeMemoryInvites([{ token, email: null }]);
+    const handleInvite = createInviteHandler({
+      invites,
+      credentials: new MemoryOAuthStore(),
+      users: { async getOrCreateUser() { return "01TESTUSER"; } },
+      displayName: "FamJam",
+      publicIssuerUrl: new URL("https://auth.yabro.io"),
+    });
+
+    const getRes = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`),
+      token,
+      "req-headers",
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(getRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(getRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+
+    // Cross-origin POST rejected with 403
+    const crossOriginRes = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example" },
+        body: new URLSearchParams({
+          email: "a@b.com",
+          password: "password123",
+          confirm: "password123",
+        }).toString(),
+      }),
+      token,
+      "req-xorigin",
+    );
+    expect(crossOriginRes.status).toBe(403);
+    expect(await invites.findValid(token)).not.toBeNull();
+
+    // Password > 512 chars rejected with 400
+    const longPw = "a".repeat(513);
+    const longRes = await handleInvite(
+      new Request(`https://auth.yabro.io/invite/${token}`, {
+        method: "POST",
+        headers: { Origin: "https://auth.yabro.io", "Sec-Fetch-Site": "same-origin" },
+        body: new URLSearchParams({
+          email: "a@b.com",
+          password: longPw,
+          confirm: longPw,
+        }).toString(),
+      }),
+      token,
+      "req-long",
+    );
+    expect(longRes.status).toBe(400);
+    expect(await invites.findValid(token)).not.toBeNull();
   });
 });

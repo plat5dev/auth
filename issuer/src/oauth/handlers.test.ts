@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 
-import { hashPassword, randomToken } from "../crypto.ts";
+import { hashPassword, randomToken, verifyPassword } from "../crypto.ts";
+import { ConfigError, EmailDeliveryError } from "../errors.ts";
 import { MemorySigningKeyStore } from "../keys.ts";
+import { MemoryRateLimiter } from "../rate-limit.ts";
 import { defaultTheme } from "../theme.ts";
 import { createOAuthHandler, type OAuthHandlerDeps } from "./handlers.ts";
 import { MemoryOAuthStore } from "./store.ts";
@@ -280,9 +282,10 @@ describe("native OAuth 2.0 + password auth handler", () => {
 
   test("prompt=create routes to /register, email code verification works, and disableSignup blocks it", async () => {
     const { handler, sentCodes } = makeHarness();
+    const { challenge } = pkcePair();
     const authRes = await handler(
       new Request(
-        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&prompt=create`,
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&prompt=create`,
       ),
       "r-create",
     );
@@ -324,7 +327,7 @@ describe("native OAuth 2.0 + password auth handler", () => {
     const closed = makeHarness({ disableSignup: true });
     const closedAuth = await closed.handler(
       new Request(
-        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&prompt=create`,
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&prompt=create`,
       ),
       "r-closed-auth",
     );
@@ -340,13 +343,49 @@ describe("native OAuth 2.0 + password auth handler", () => {
     expect(closedReg.status).toBe(403);
   });
 
-  test("password reset verifies 6-digit code and updates credentials", async () => {
+  test("password reset verifies 6-digit code, updates credentials, and revokes existing refresh tokens", async () => {
     const { store, handler, sentCodes } = makeHarness();
     await store.setPassword("bob@example.com", await hashPassword("oldpassword123"));
 
+    // Obtain a live refresh token before the password reset.
+    const { verifier, challenge } = pkcePair();
+    const loginAuth = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-pre-reset-auth",
+    );
+    const loginRes = await handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: extractCookie(loginAuth),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "bob@example.com", password: "oldpassword123" }),
+      }),
+      "r-pre-reset-login",
+    );
+    const preCode = new URL(loginRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokRes = await handler(
+      new Request("http://127.0.0.1:5000/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: preCode,
+          redirect_uri: REDIRECT_URI,
+          client_id: "plat5",
+          code_verifier: verifier,
+        }),
+      }),
+      "r-pre-reset-tok",
+    );
+    const { refresh_token: oldRefresh } = (await tokRes.json()) as { refresh_token: string };
+
     const authRes = await handler(
       new Request(
-        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code`,
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
       ),
       "r-reset-auth",
     );
@@ -379,6 +418,21 @@ describe("native OAuth 2.0 + password auth handler", () => {
     expect(finishReset.status).toBe(302);
     expect(finishReset.headers.get("Location")).toBe("/login?reset=1");
 
+    // Pre-reset refresh token is now revoked.
+    const revokedRef = await handler(
+      new Request("http://127.0.0.1:5000/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: oldRefresh,
+          client_id: "plat5",
+        }),
+      }),
+      "r-post-reset-ref",
+    );
+    expect(revokedRef.status).toBe(400);
+
     // Login succeeds with the new password.
     const loginNew = await handler(
       new Request("http://127.0.0.1:5000/login", {
@@ -389,5 +443,486 @@ describe("native OAuth 2.0 + password auth handler", () => {
       "r-reset-login",
     );
     expect(loginNew.status).toBe(302);
+  });
+
+  test("requires PKCE S256 with valid 43-char base64url code_challenge and ignores scope", async () => {
+    const { store, handler } = makeHarness();
+    await store.setPassword("pkce@example.com", await hashPassword("validpassword123"));
+    const { verifier, challenge } = pkcePair();
+
+    // Missing code_challenge, missing method, wrong method, invalid challenge format -> 400
+    for (const extra of [
+      "",
+      `&code_challenge=${challenge}`,
+      `&code_challenge=${challenge}&code_challenge_method=plain`,
+      `&code_challenge=too-short&code_challenge_method=S256`,
+      `&code_challenge=${"a".repeat(42)}=&code_challenge_method=S256`,
+    ]) {
+      const res = await handler(
+        new Request(
+          `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code${extra}`,
+        ),
+        "r-pkce-req",
+      );
+      expect(res.status).toBe(400);
+    }
+
+    // Valid PKCE + ?scope=openid%20profile is accepted, and `scope` is NOT emitted in JWT.
+    const okAuth = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&scope=openid%20profile&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-scope-ignored",
+    );
+    expect(okAuth.status).toBe(302);
+    const loginRes = await handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: extractCookie(okAuth),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "pkce@example.com", password: "validpassword123" }),
+      }),
+      "r-scope-login",
+    );
+    const code = new URL(loginRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokRes = await handler(
+      new Request("http://127.0.0.1:5000/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: REDIRECT_URI,
+          client_id: "plat5",
+          code_verifier: verifier,
+        }),
+      }),
+      "r-scope-tok",
+    );
+    expect(tokRes.status).toBe(200);
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+    const jwks = (await (
+      await handler(new Request("http://127.0.0.1:5000/.well-known/jwks.json"), "r-jwks")
+    ).json()) as JSONWebKeySet;
+    const { payload } = await jwtVerify(access_token, createLocalJWKSet(jwks), {
+      issuer: ISSUER,
+      audience: "plat5",
+    });
+    expect(payload.scope).toBeUndefined();
+  });
+
+  test("empty AUTH_ALLOWED_AUDIENCES only allows omitted audience or audience === client_id", async () => {
+    const { handler } = makeHarness({ allowedAudiences: [] });
+    const { challenge } = pkcePair();
+
+    const omitted = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-aud-none",
+    );
+    expect(omitted.status).toBe(302);
+
+    const matching = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&audience=plat5&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-aud-match",
+    );
+    expect(matching.status).toBe(302);
+
+    const foreign = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&audience=other-service&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-aud-foreign",
+    );
+    expect(foreign.status).toBe(400);
+  });
+
+  test("verification codes are bound to auth session and cannot overwrite existing accounts on verify", async () => {
+    const { store, handler, sentCodes } = makeHarness();
+    const { challenge } = pkcePair();
+
+    const authA = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-sess-a",
+    );
+    const cookieA = extractCookie(authA);
+
+    const authB = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-sess-b",
+    );
+    const cookieB = extractCookie(authB);
+
+    // Attacker (session A) starts registration for victim@example.com with attacker's password.
+    await handler(
+      new Request("http://127.0.0.1:5000/register", {
+        method: "POST",
+        headers: { Cookie: cookieA, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "victim@example.com",
+          password: "attacker-password",
+          confirm: "attacker-password",
+        }),
+      }),
+      "r-reg-a",
+    );
+    const codeA = sentCodes[0]!.code;
+
+    // Victim (session B) starts registration for victim@example.com with victim's password.
+    await handler(
+      new Request("http://127.0.0.1:5000/register", {
+        method: "POST",
+        headers: { Cookie: cookieB, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "victim@example.com",
+          password: "victim-real-password",
+          confirm: "victim-real-password",
+        }),
+      }),
+      "r-reg-b",
+    );
+    const codeB = sentCodes[1]!.code;
+
+    // Session A cannot submit session B's code.
+    const crossSession = await handler(
+      new Request("http://127.0.0.1:5000/register/verify", {
+        method: "POST",
+        headers: { Cookie: cookieA, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: "victim@example.com", code: codeB }),
+      }),
+      "r-cross",
+    );
+    expect(crossSession.status).toBe(400);
+
+    // Victim completes registration with codeB -> 302.
+    const victimDone = await handler(
+      new Request("http://127.0.0.1:5000/register/verify", {
+        method: "POST",
+        headers: { Cookie: cookieB, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: "victim@example.com", code: codeB }),
+      }),
+      "r-victim-done",
+    );
+    expect(victimDone.status).toBe(302);
+
+    // Even if attacker later submits codeA, createPasswordIfAbsent refuses overwrite -> 409!
+    const lateOverwrite = await handler(
+      new Request("http://127.0.0.1:5000/register/verify", {
+        method: "POST",
+        headers: { Cookie: cookieA, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: "victim@example.com", code: codeA }),
+      }),
+      "r-late-overwrite",
+    );
+    expect(lateOverwrite.status).toBe(409);
+    const storedHash = await store.getPasswordHash("victim@example.com");
+    expect(await verifyPassword("victim-real-password", storedHash!)).toBe(true);
+    expect(await verifyPassword("attacker-password", storedHash!)).toBe(false);
+  });
+
+  test("refresh token fails when user credentials have been deleted", async () => {
+    const { store, handler } = makeHarness();
+    await store.setPassword("del@example.com", await hashPassword("delete-me-pass"));
+    const { verifier, challenge } = pkcePair();
+
+    const authRes = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-del-auth",
+    );
+    const loginRes = await handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: extractCookie(authRes),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "del@example.com", password: "delete-me-pass" }),
+      }),
+      "r-del-login",
+    );
+    const code = new URL(loginRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokRes = await handler(
+      new Request("http://127.0.0.1:5000/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: REDIRECT_URI,
+          client_id: "plat5",
+          code_verifier: verifier,
+        }),
+      }),
+      "r-del-tok",
+    );
+    const { refresh_token } = (await tokRes.json()) as { refresh_token: string };
+
+    // Remove password credentials without explicitly calling revoke -> refresh must still fail closed.
+    await store.deletePassword("del@example.com");
+    const refRes = await handler(
+      new Request("http://127.0.0.1:5000/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token,
+          client_id: "plat5",
+        }),
+      }),
+      "r-del-ref",
+    );
+    expect(refRes.status).toBe(400);
+    const body = (await refRes.json()) as { error: string };
+    expect(body.error).toBe("invalid_grant");
+  });
+
+  test("verification code attempt cap locks out after 5 failed attempts", async () => {
+    const { handler, sentCodes } = makeHarness({ rateLimiter: null });
+    const { challenge } = pkcePair();
+
+    const authRes = await handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-cap-auth",
+    );
+    const cookie = extractCookie(authRes);
+
+    await handler(
+      new Request("http://127.0.0.1:5000/register", {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "cap@example.com",
+          password: "password1234",
+          confirm: "password1234",
+        }),
+      }),
+      "r-cap-reg",
+    );
+    const realCode = sentCodes[0]!.code;
+    const wrongCode = realCode === "000000" ? "111111" : "000000";
+
+    for (let i = 0; i < 5; i++) {
+      const res = await handler(
+        new Request("http://127.0.0.1:5000/register/verify", {
+          method: "POST",
+          headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ email: "cap@example.com", code: wrongCode }),
+        }),
+        `r-wrong-${i}`,
+      );
+      expect(res.status).toBe(400);
+    }
+
+    // 6th attempt fails even with the correct code.
+    const sixth = await handler(
+      new Request("http://127.0.0.1:5000/register/verify", {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: "cap@example.com", code: realCode }),
+      }),
+      "r-sixth",
+    );
+    expect(sixth.status).toBe(400);
+    expect(await sixth.text()).toContain("expired or too many attempts");
+  });
+
+  test("malformed Cookie header returns 400 session expired instead of 500", async () => {
+    const { handler } = makeHarness();
+    const res = await handler(
+      new Request("http://127.0.0.1:5000/login", {
+        headers: { Cookie: "__Host-plat5_auth_session=%E0%A4%A; other=%ZZ" },
+      }),
+      "r-bad-cookie",
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("Sign-in session expired");
+  });
+
+  test("sendCode ConfigError/EmailDeliveryError returns 503 HTML and invalidates unsent code", async () => {
+    const { challenge } = pkcePair();
+
+    // ConfigError on /register
+    const h1 = makeHarness({
+      sendCode: async () => {
+        throw new ConfigError("SMTP missing");
+      },
+    });
+    const auth1 = await h1.handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-err-1",
+    );
+    const res1 = await h1.handler(
+      new Request("http://127.0.0.1:5000/register", {
+        method: "POST",
+        headers: {
+          Cookie: extractCookie(auth1),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          email: "fail@example.com",
+          password: "password1234",
+          confirm: "password1234",
+        }),
+      }),
+      "r-err-reg",
+    );
+    expect(res1.status).toBe(503);
+    expect(await res1.text()).toContain("temporarily unavailable");
+    // Unsent verification code was invalidated.
+    expect(h1.store.verifications.every((v) => v.used_at !== null)).toBe(true);
+
+    // EmailDeliveryError on /reset
+    const h2 = makeHarness({
+      sendCode: async () => {
+        throw new EmailDeliveryError("SMTP timeout");
+      },
+    });
+    await h2.store.setPassword("fail@example.com", await hashPassword("password1234"));
+    const auth2 = await h2.handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-err-2",
+    );
+    const res2 = await h2.handler(
+      new Request("http://127.0.0.1:5000/reset", {
+        method: "POST",
+        headers: {
+          Cookie: extractCookie(auth2),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "fail@example.com" }),
+      }),
+      "r-err-reset",
+    );
+    expect(res2.status).toBe(503);
+    expect(await res2.text()).toContain("temporarily unavailable");
+    expect(h2.store.verifications.every((v) => v.used_at !== null)).toBe(true);
+  });
+
+  test("security headers, __Host- cookie prefix on HTTPS vs HTTP, Origin/Sec-Fetch-Site, max password length, and rate limiting", async () => {
+    const { challenge } = pkcePair();
+
+    // HTTPS issuer uses __Host-plat5_auth_session + Secure
+    const httpsH = makeHarness({
+      publicIssuerUrl: new URL("https://auth.example.com"),
+      rateLimiter: new MemoryRateLimiter(),
+    });
+    const httpsAuth = await httpsH.handler(
+      new Request(
+        `http://127.0.0.1:5000/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-https-auth",
+    );
+    const httpsSetCookie = httpsAuth.headers.get("Set-Cookie") ?? "";
+    expect(httpsSetCookie).toContain("__Host-plat5_auth_session=");
+    expect(httpsSetCookie).toContain("Secure");
+    const httpsCookie = extractCookie(httpsAuth);
+
+    // HTML response carries browser security headers
+    const loginGet = await httpsH.handler(
+      new Request("http://127.0.0.1:5000/login", { headers: { Cookie: httpsCookie } }),
+      "r-login-get",
+    );
+    expect(loginGet.status).toBe(200);
+    expect(loginGet.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(loginGet.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(loginGet.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(loginGet.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    expect(loginGet.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+
+    // Cross-origin POST rejected with 403
+    const crossOrigin = await httpsH.handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: httpsCookie,
+          Origin: "https://evil.example",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "a@b.com", password: "password123" }),
+      }),
+      "r-csrf-origin",
+    );
+    expect(crossOrigin.status).toBe(403);
+
+    const crossSiteFetch = await httpsH.handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: httpsCookie,
+          "Sec-Fetch-Site": "cross-site",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "a@b.com", password: "password123" }),
+      }),
+      "r-csrf-fetch",
+    );
+    expect(crossSiteFetch.status).toBe(403);
+
+    // Same-origin matching PUBLIC_ISSUER_URL is allowed; >512 char password rejected cleanly
+    const overlong = await httpsH.handler(
+      new Request("http://127.0.0.1:5000/login", {
+        method: "POST",
+        headers: {
+          Cookie: httpsCookie,
+          Origin: "https://auth.example.com",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ email: "a@b.com", password: "x".repeat(513) }),
+      }),
+      "r-long-pw",
+    );
+    expect(overlong.status).toBe(401);
+
+    // Rate limiting kicks in after per-email limit (10) on /login
+    let hit429: Response | null = null;
+    for (let i = 0; i < 12; i++) {
+      const res = await httpsH.handler(
+        new Request("http://127.0.0.1:5000/login", {
+          method: "POST",
+          headers: {
+            Cookie: httpsCookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({ email: "ratelimit@example.com", password: "x".repeat(513) }),
+        }),
+        `r-rl-${i}`,
+      );
+      if (res.status === 429) {
+        hit429 = res;
+        break;
+      }
+    }
+    expect(hit429).not.toBeNull();
+    expect(Number(hit429!.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+
+    // HTTP issuer uses plat5_auth_session without Secure
+    const httpH = makeHarness({ publicIssuerUrl: new URL("http://localhost:5401") });
+    const httpAuth = await httpH.handler(
+      new Request(
+        `http://localhost:5401/authorize?client_id=plat5&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      "r-http-auth",
+    );
+    const httpSetCookie = httpAuth.headers.get("Set-Cookie") ?? "";
+    expect(httpSetCookie.startsWith("plat5_auth_session=")).toBe(true);
+    expect(httpSetCookie).not.toContain("Secure");
   });
 });

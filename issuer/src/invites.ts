@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ulid } from "ulid";
-import { hashPassword } from "./crypto.ts";
+import { hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "./crypto.ts";
 import type { Sql } from "./db/pool.ts";
 import type { UsersStore } from "./db/users.ts";
 import type { PasswordCredentialsRepo } from "./oauth/store.ts";
 import type { Theme } from "./theme.ts";
-import { escapeHtml, renderAuthPage } from "./ui.ts";
+import { escapeHtml, HTML_SECURITY_HEADERS, isCrossOriginPost, renderAuthPage } from "./ui.ts";
 
 export interface AuthInviteRow {
   id: string;
@@ -21,6 +21,11 @@ export interface CreatedInvite {
   email: string | null;
   expires_at: Date;
 }
+
+export type RedeemInviteResult =
+  | { status: "ok"; invite: AuthInviteRow }
+  | { status: "invalid" }
+  | { status: "conflict" };
 
 export function generateInviteToken(): string {
   return randomBytes(32).toString("base64url");
@@ -58,6 +63,11 @@ export function isValidEmail(email: string): boolean {
 export interface InviteRepo {
   findValid(token: string): Promise<AuthInviteRow | null>;
   consume(token: string): Promise<AuthInviteRow | null>;
+  /**
+   * Optional atomic transaction that inserts credentials only if absent and
+   * consumes the invite only if the insert succeeded.
+   */
+  redeem?(token: string, email: string, passwordHash: string): Promise<RedeemInviteResult>;
 }
 
 export class InvitesStore implements InviteRepo {
@@ -108,6 +118,43 @@ export class InvitesStore implements InviteRepo {
     return rows[0] ?? null;
   }
 
+  async redeem(token: string, email: string, passwordHash: string): Promise<RedeemInviteResult> {
+    const tokenHash = hashInviteToken(token);
+    return this.sql.begin(async (tx) => {
+      const rows = await tx<AuthInviteRow[]>`
+        SELECT id, email, expires_at, used_at, created_at
+        FROM auth_invites
+        WHERE token_hash = ${tokenHash}
+          AND used_at IS NULL
+          AND expires_at > now()
+        FOR UPDATE
+      `;
+      const invite = rows[0];
+      if (!invite) {
+        return { status: "invalid" };
+      }
+
+      const targetEmail = invite.email ? normalizeEmail(invite.email) : email;
+      const inserted = await tx<{ email: string }[]>`
+        INSERT INTO password_credentials (email, password_hash, updated_at)
+        VALUES (${targetEmail}, ${passwordHash}, now())
+        ON CONFLICT (email) DO NOTHING
+        RETURNING email
+      `;
+      if (inserted.length === 0) {
+        return { status: "conflict" };
+      }
+
+      const updated = await tx<AuthInviteRow[]>`
+        UPDATE auth_invites
+        SET used_at = now()
+        WHERE id = ${invite.id}
+        RETURNING id, email, expires_at, used_at, created_at
+      `;
+      return { status: "ok", invite: updated[0] ?? invite };
+    });
+  }
+
   async listInvites(): Promise<AuthInviteRow[]> {
     return this.sql<AuthInviteRow[]>`
       SELECT id, email, expires_at, used_at, created_at
@@ -155,11 +202,11 @@ function renderInviteForm(opts: {
       </label>
       <label>
         Password (min 8 characters)
-        <input type="password" name="password" required minlength="8" autocomplete="new-password" />
+        <input type="password" name="password" required minlength="${MIN_PASSWORD_LENGTH}" maxlength="${MAX_PASSWORD_LENGTH}" autocomplete="new-password" />
       </label>
       <label>
         Confirm password
-        <input type="password" name="confirm" required minlength="8" autocomplete="new-password" />
+        <input type="password" name="confirm" required minlength="${MIN_PASSWORD_LENGTH}" maxlength="${MAX_PASSWORD_LENGTH}" autocomplete="new-password" />
       </label>
       <button type="submit">Create account</button>
     </form>
@@ -174,11 +221,12 @@ function renderInviteForm(opts: {
 
 export interface InviteHandlerDeps {
   invites: InviteRepo;
-  credentials: Pick<PasswordCredentialsRepo, "setPassword">;
+  credentials: Pick<PasswordCredentialsRepo, "getPasswordHash" | "createPasswordIfAbsent">;
   users: Pick<UsersStore, "getOrCreateUser">;
   displayName: string;
   theme?: Theme;
   appUrl?: string | null;
+  publicIssuerUrl?: URL | null;
 }
 
 export function createInviteHandler(deps: InviteHandlerDeps) {
@@ -187,6 +235,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Request-ID": requestId,
+      ...HTML_SECURITY_HEADERS,
     };
 
     const invalidResponse = () =>
@@ -216,6 +265,19 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
     }
 
     if (request.method === "POST") {
+      if (isCrossOriginPost(request, deps.publicIssuerUrl)) {
+        return new Response(
+          renderAuthPage({
+            title: "Forbidden",
+            displayName: deps.displayName,
+            theme: deps.theme,
+            body: `<h1>Request rejected</h1>
+                   <p>Cross-origin form submissions are not allowed.</p>`,
+          }),
+          { status: 403, headers: htmlHeaders },
+        );
+      }
+
       const invite = await deps.invites.findValid(token);
       if (!invite) return invalidResponse();
 
@@ -239,7 +301,7 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
         );
       }
 
-      if (password.length < 8) {
+      if (password.length < MIN_PASSWORD_LENGTH) {
         return new Response(
           renderInviteForm({
             displayName: deps.displayName,
@@ -247,6 +309,19 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
             lockedEmail: invite.email,
             emailValue: email,
             error: "Password must be at least 8 characters.",
+          }),
+          { status: 400, headers: htmlHeaders },
+        );
+      }
+
+      if (password.length > MAX_PASSWORD_LENGTH) {
+        return new Response(
+          renderInviteForm({
+            displayName: deps.displayName,
+            theme: deps.theme,
+            lockedEmail: invite.email,
+            emailValue: email,
+            error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters.`,
           }),
           { status: 400, headers: htmlHeaders },
         );
@@ -265,12 +340,38 @@ export function createInviteHandler(deps: InviteHandlerDeps) {
         );
       }
 
-      // Atomically consume the one-time invite before writing credentials.
-      const consumed = await deps.invites.consume(token);
-      if (!consumed) return invalidResponse();
+      const conflictResponse = () =>
+        new Response(
+          renderInviteForm({
+            displayName: deps.displayName,
+            theme: deps.theme,
+            lockedEmail: invite.email,
+            emailValue: email,
+            error: "An account with this email already exists. Try signing in.",
+          }),
+          { status: 409, headers: htmlHeaders },
+        );
+
+      // Check before hashing or consuming so an existing account never consumes an open invite.
+      const existing = await deps.credentials.getPasswordHash(email);
+      if (existing) {
+        return conflictResponse();
+      }
 
       const hash = await hashPassword(password);
-      await deps.credentials.setPassword(email, hash);
+
+      if (deps.invites.redeem) {
+        const result = await deps.invites.redeem(token, email, hash);
+        if (result.status === "invalid") return invalidResponse();
+        if (result.status === "conflict") return conflictResponse();
+      } else {
+        const consumed = await deps.invites.consume(token);
+        if (!consumed) return invalidResponse();
+
+        const created = await deps.credentials.createPasswordIfAbsent(email, hash);
+        if (!created) return conflictResponse();
+      }
+
       await deps.users.getOrCreateUser("password", email);
 
       const continueLink = deps.appUrl
