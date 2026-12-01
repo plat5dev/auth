@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { ConfigError } from "./errors.ts";
-import { buildSmtpTransportOptions, getSmtpFrom, parseSmtpPort } from "./smtp.ts";
+import {
+  buildSmtpTransportOptions,
+  getSmtpFrom,
+  parseSmtpPort,
+  validateSmtpStartup,
+} from "./smtp.ts";
 
 const savedFrom = process.env.SMTP_FROM;
 
@@ -62,5 +67,19 @@ describe("SMTP env edge cases", () => {
     const implicitTls = buildSmtpTransportOptions({ ...base, SMTP_PORT: "465" });
     expect(implicitTls.secure).toBe(true);
     expect("requireTLS" in implicitTls).toBe(false);
+  });
+
+  test("validateSmtpStartup requires SMTP_FROM along with host/user/pass unless devMode or disableSignup", () => {
+    const partial = {
+      SMTP_HOST: "smtp.example.com",
+      SMTP_USER: "user",
+      SMTP_PASS: "pass",
+    };
+    expect(() => validateSmtpStartup(false, false, partial)).toThrow(ConfigError);
+    expect(() =>
+      validateSmtpStartup(false, false, { ...partial, SMTP_FROM: "auth@example.com" }),
+    ).not.toThrow();
+    expect(() => validateSmtpStartup(true, false, partial)).not.toThrow();
+    expect(() => validateSmtpStartup(false, true, partial)).not.toThrow();
   });
 });

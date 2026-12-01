@@ -1,3 +1,4 @@
+import type { ClientRegistry } from "../clients.ts";
 import type { UsersStore } from "../db/users.ts";
 import { ACCESS_TOKEN_TTL_SECS, signAccessToken, type SigningKeyStore } from "../keys.ts";
 import { parsePublicIssuerUrl, resolveIssuerUrl } from "../public-issuer.ts";
@@ -7,9 +8,7 @@ import { devModeEnabled } from "./mode.ts";
 export type DevTokenDeps = {
   keys: SigningKeyStore;
   users: Pick<UsersStore, "getOrCreateUser">;
-  allowedClients: string[];
-  /** Optional AUTH_ALLOWED_AUDIENCES restriction (empty = audience must be omitted or match client_id). */
-  allowedAudiences?: string[];
+  clients: ClientRegistry;
   /** Identity provider label stored on the user row (matches password flow). */
   provider?: string;
 };
@@ -99,7 +98,7 @@ export async function handleDevToken(
     "client_id" in body &&
     typeof (body as { client_id: unknown }).client_id === "string"
       ? (body as { client_id: string }).client_id.trim()
-      : (deps.allowedClients[0] ?? "plat5");
+      : (deps.clients.firstId() ?? "plat5");
   const audienceField =
     typeof body === "object" &&
     body !== null &&
@@ -125,11 +124,11 @@ export async function handleDevToken(
     );
   }
 
-  if (!deps.allowedClients.includes(clientIdRaw)) {
+  const client = deps.clients.get(clientIdRaw);
+  if (!client) {
+    const allowedIds = deps.clients.listIds();
     const allowedHint =
-      deps.allowedClients.length > 0
-        ? ` (allowed: ${deps.allowedClients.join(", ")})`
-        : "";
+      allowedIds.length > 0 ? ` (allowed: ${allowedIds.join(", ")})` : "";
     return json(
       422,
       {
@@ -145,16 +144,15 @@ export async function handleDevToken(
     );
   }
 
-  const allowedAudiences = deps.allowedAudiences ?? [];
-  if (allowedAudiences.length === 0) {
-    if (audienceRaw !== clientIdRaw) {
+  if (client.audiences.length === 0) {
+    if (audienceRaw !== client.id) {
       return json(
         422,
         {
           error: {
             type: "invalid_request_error",
             code: "VALIDATION_ERROR",
-            message: `audience not allowed: ${audienceRaw} (must match client_id ${clientIdRaw} when AUTH_ALLOWED_AUDIENCES is empty)`,
+            message: `audience not allowed: ${audienceRaw} (must match client_id ${client.id} when client audiences is empty)`,
             request_id: requestId,
             details: null,
           },
@@ -162,14 +160,14 @@ export async function handleDevToken(
         requestId,
       );
     }
-  } else if (!allowedAudiences.includes(audienceRaw)) {
+  } else if (!client.audiences.includes(audienceRaw)) {
     return json(
       422,
       {
         error: {
           type: "invalid_request_error",
           code: "VALIDATION_ERROR",
-          message: `audience not allowed: ${audienceRaw} (allowed: ${allowedAudiences.join(", ")})`,
+          message: `audience not allowed: ${audienceRaw} (allowed: ${client.audiences.join(", ")})`,
           request_id: requestId,
           details: null,
         },

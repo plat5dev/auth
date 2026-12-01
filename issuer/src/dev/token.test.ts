@@ -1,17 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { decodeJwt } from "jose";
 
+import { ClientRegistry } from "../clients.ts";
 import { MemorySigningKeyStore } from "../keys.ts";
 import { devModeEnabled } from "./mode.ts";
 import { createDevTokenHandler, type DevTokenDeps } from "./token.ts";
 
 const USER_ID = "01TESTUSERID00000000000000";
 
-function deps(): DevTokenDeps {
+function deps(clients?: ClientRegistry): DevTokenDeps {
   return {
     keys: new MemorySigningKeyStore(),
     users: { getOrCreateUser: async () => USER_ID },
-    allowedClients: ["plat5"],
+    clients: clients ?? ClientRegistry.fromSingle({ id: "plat5", redirectUris: [], audiences: [] }),
   };
 }
 
@@ -37,10 +38,10 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     }
   });
 
-  test("honors injected env AUTH_TOKEN_EMAIL and enforces allowedAudiences", async () => {
+  test("honors injected env AUTH_TOKEN_EMAIL and enforces per-client audiences", async () => {
     const handler = createDevTokenHandler(
       { AUTH_DEV_MODE: "true", AUTH_TOKEN_EMAIL: "true" },
-      { ...deps(), allowedAudiences: ["plat5-api"] },
+      deps(ClientRegistry.fromSingle({ id: "plat5", redirectUris: [], audiences: ["plat5-api"] })),
     );
     expect(handler).not.toBeNull();
     const bad = await handler!(mintRequest(), "req-aud-bad");
@@ -100,22 +101,62 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     ).toThrow("Invalid PUBLIC_ISSUER_URL");
   });
 
-  test("defaults client_id to the first allowed client when omitted", async () => {
-    const handler = createDevTokenHandler(
-      { AUTH_DEV_MODE: "true" },
-      { ...deps(), allowedClients: ["operator-console", "cli"] },
+  test("defaults client_id to the first allowed client when omitted and isolates per-client audiences", async () => {
+    const multi = ClientRegistry.fromList([
+      { id: "operator-console", redirectUris: [], audiences: ["operator-api"] },
+      { id: "cli", redirectUris: [], audiences: [] },
+    ]);
+    const handler = createDevTokenHandler({ AUTH_DEV_MODE: "true" }, deps(multi));
+
+    // Default client is operator-console, which requires operator-api audience.
+    const defaultWithAud = await handler!(
+      new Request("http://127.0.0.1:5000/dev/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "e2e-a@plat5.test", audience: "operator-api" }),
+      }),
+      "req-3",
     );
-    const res = await handler!(mintRequest(), "req-3");
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { access_token: string };
-    expect(decodeJwt(body.access_token).aud).toBe("operator-console");
+    expect(defaultWithAud.status).toBe(200);
+    const body = (await defaultWithAud.json()) as { access_token: string };
+    expect(decodeJwt(body.access_token).aud).toBe("operator-api");
+
+    // Cross-client audience: cli cannot mint operator-api!
+    const crossAud = await handler!(
+      new Request("http://127.0.0.1:5000/dev/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "e2e-a@plat5.test",
+          client_id: "cli",
+          audience: "operator-api",
+        }),
+      }),
+      "req-cross-aud",
+    );
+    expect(crossAud.status).toBe(422);
+
+    // cli can mint its own default audience ("cli").
+    const cliOwn = await handler!(
+      new Request("http://127.0.0.1:5000/dev/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "e2e-a@plat5.test", client_id: "cli" }),
+      }),
+      "req-cli-own",
+    );
+    expect(cliOwn.status).toBe(200);
+    expect(decodeJwt(((await cliOwn.json()) as { access_token: string }).access_token).aud).toBe(
+      "cli",
+    );
   });
 
   test("lists allowed client_ids in 422 when client_id is not allowed", async () => {
-    const handler = createDevTokenHandler(
-      { AUTH_DEV_MODE: "true" },
-      { ...deps(), allowedClients: ["operator-console", "cli"] },
-    );
+    const multi = ClientRegistry.fromList([
+      { id: "operator-console", redirectUris: [], audiences: [] },
+      { id: "cli", redirectUris: [], audiences: [] },
+    ]);
+    const handler = createDevTokenHandler({ AUTH_DEV_MODE: "true" }, deps(multi));
     const req = new Request("http://127.0.0.1:5000/dev/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -129,11 +170,11 @@ describe("AUTH_DEV_MODE gate on /dev/token", () => {
     );
   });
 
-  test("restricts arbitrary audience when AUTH_ALLOWED_AUDIENCES is empty and sets no-store headers", async () => {
+  test("restricts arbitrary audience when client audiences is empty and sets no-store headers", async () => {
     const handler = createDevTokenHandler({ AUTH_DEV_MODE: "true" }, deps());
     expect(handler).not.toBeNull();
 
-    // Audience differing from client_id is rejected when allowedAudiences is empty.
+    // Audience differing from client_id is rejected when client audiences is empty.
     const badAud = await handler!(
       new Request("http://127.0.0.1:5000/dev/token", {
         method: "POST",

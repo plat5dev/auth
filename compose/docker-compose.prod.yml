@@ -1,5 +1,5 @@
 # Production stack — pulls ghcr.io/plat5dev/auth:${AUTH_VERSION}.
-# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.4.4).
+# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.5.0).
 # Build locally: add -f docker-compose.prod.build.yml and --build.
 name: auth
 
@@ -53,10 +53,13 @@ services:
       SMTP_TLS_INSECURE: ${SMTP_TLS_INSECURE:-false}
       AUTH_DISABLE_SIGNUP: ${AUTH_DISABLE_SIGNUP:-}
       PUBLIC_ISSUER_URL: ${PUBLIC_ISSUER_URL:?PUBLIC_ISSUER_URL is required}
-      AUTH_ALLOWED_CLIENTS: ${AUTH_ALLOWED_CLIENTS:-plat5}
-      AUTH_ALLOWED_REDIRECT_URIS: ${AUTH_ALLOWED_REDIRECT_URIS:?AUTH_ALLOWED_REDIRECT_URIS is required}
+      # Configure either single-client flat env vars OR AUTH_CLIENTS_FILE (mutually exclusive).
+      AUTH_CLIENTS_FILE: ${AUTH_CLIENTS_FILE:-}
+      AUTH_ALLOWED_CLIENTS: ${AUTH_ALLOWED_CLIENTS:-}
+      AUTH_ALLOWED_REDIRECT_URIS: ${AUTH_ALLOWED_REDIRECT_URIS:-}
       AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:-}
       AUTH_ALLOWED_ORIGINS: ${AUTH_ALLOWED_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       AUTH_TOKEN_EMAIL: ${AUTH_TOKEN_EMAIL:-}
       AUTH_DISPLAY_NAME: ${AUTH_DISPLAY_NAME:-Plat5}
       AUTH_THEME_FILE: ${AUTH_THEME_FILE:-}

@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { metrics } from "@opentelemetry/api";
 
-import { createCorsHeaders } from "./cors.ts";
+import { TrustedProxies } from "./client-ip.ts";
+import { loadClientsConfig } from "./clients.ts";
+import { createCorsHeaders, parseAllowedOrigins } from "./cors.ts";
 import { migrate } from "./db/migrate.ts";
 import { connect } from "./db/pool.ts";
 import { UsersStore } from "./db/users.ts";
@@ -49,15 +51,6 @@ function envPort(name: string, fallback: number): number {
   return port;
 }
 
-function csvEnv(name: string, fallback: string[]): string[] {
-  const raw = process.env[name];
-  if (raw === undefined) return fallback;
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 const displayName = envString("AUTH_DISPLAY_NAME", "Plat5");
 const disableSignup = parseStrictBool("AUTH_DISABLE_SIGNUP", process.env);
 const tokenEmail = tokenEmailEnabled(process.env);
@@ -67,6 +60,10 @@ const theme = loadTheme({
   themeFile: process.env.AUTH_THEME_FILE,
 });
 const publicIssuerUrl = parsePublicIssuerUrl(process.env);
+const clients = loadClientsConfig(process.env);
+const allowedOrigins = parseAllowedOrigins(process.env.AUTH_ALLOWED_ORIGINS);
+const trustedProxies = TrustedProxies.parse(process.env.TRUSTED_PROXIES);
+const getCorsHeaders = createCorsHeaders(allowedOrigins);
 
 try {
   startTelemetry();
@@ -128,12 +125,6 @@ const purgeInterval = setInterval(() => {
 }, 60 * 60 * 1000);
 purgeInterval.unref?.();
 
-const allowedClients = csvEnv("AUTH_ALLOWED_CLIENTS", ["plat5"]);
-const allowedRedirectURIs = csvEnv("AUTH_ALLOWED_REDIRECT_URIS", []);
-const allowedAudiences = csvEnv("AUTH_ALLOWED_AUDIENCES", []);
-const allowedOrigins = csvEnv("AUTH_ALLOWED_ORIGINS", []);
-const getCorsHeaders = createCorsHeaders(allowedOrigins);
-
 if (disableSignup) {
   logger.info(
     "AUTH_DISABLE_SIGNUP=true: self-service registration is disabled (invite & CLI onboarding only)",
@@ -151,8 +142,7 @@ if (seeded.length > 0) {
 const devToken = createDevTokenHandler(process.env, {
   keys,
   users: usersStore,
-  allowedClients,
-  allowedAudiences,
+  clients,
 });
 
 const sendCode = createSendCode(process.env, {
@@ -187,9 +177,8 @@ const handleOAuth = createOAuthHandler({
   displayName,
   theme,
   publicIssuerUrl,
-  allowedClients,
-  allowedRedirectURIs,
-  allowedAudiences,
+  clients,
+  trustedProxies,
   disableSignup,
   hidePasswordReset,
   tokenEmail,

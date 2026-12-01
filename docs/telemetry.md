@@ -22,8 +22,8 @@ In addition to HTTP (`http_requests_total`, `http_request_duration_seconds`), DB
 |--------|------|--------|
 | `auth_decisions_total` | Counter | `outcome` (`allow`, `deny`) |
 | `auth_success_total` | Counter | `provider` |
-| `auth_failures_total` | Counter | `provider` |
+| `auth_failures_total` | Counter | `provider`, `reason` (e.g. `invalid_credentials`) |
 | `auth_password_codes_total` | Counter | `delivery_method` (`email`, `log`) |
-| `auth_kv_purge_total` | Counter | `outcome` (`success`, `error`) |
+| `auth_purge_total` | Counter | `outcome` (`success`, `error`) |
 
 Route labels use an allowlist of known issuer paths (unknown paths collapse to `unmatched`). High-cardinality values (`client_id`, `redirect_uri`, user ids) stay on logs and spans, never metric labels.

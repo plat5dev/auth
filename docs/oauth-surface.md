@@ -31,11 +31,13 @@ Relying parties use the standard `sub` claim (Plat5's default `AUTH_SUBJECT_CLAI
 
 | Env | Purpose |
 |-----|---------|
-| `AUTH_ALLOWED_CLIENTS` | Comma-separated OAuth client IDs (default `plat5`) |
-| `AUTH_ALLOWED_REDIRECT_URIS` | Redirect URI allowlist (unset defaults to empty → deny-all; required in prod compose) |
-| `AUTH_ALLOWED_ORIGINS` | Browser CORS origins |
+| `AUTH_CLIENTS_FILE` | Multi-client JSON file with per-client `id`, `redirect_uris`, and optional `audiences` (mutually exclusive with flat client env vars) |
+| `AUTH_ALLOWED_CLIENTS` | Single OAuth client ID (default `plat5`; at most 1 client — use `AUTH_CLIENTS_FILE` for multiple clients) |
+| `AUTH_ALLOWED_REDIRECT_URIS` | Redirect URI allowlist for the single flat client (unset defaults to empty → deny-all; validated as `http://`/`https://` without `#fragment`) |
+| `AUTH_ALLOWED_AUDIENCES` | Optional audience allowlist for the single flat client (empty = omitted or `client_id` only) |
+| `AUTH_ALLOWED_ORIGINS` | Browser CORS origins (bare `http://`/`https://` origins) |
 
-Operators set client IDs to match whatever audience / client their API gateway expects (e.g. Plat5 often uses audience `plat5`).
+Per-client `redirect_uris` and `audiences` are enforced on `/authorize`, `/token` (both `authorization_code` and `refresh_token`), and `/dev/token`. Operators set client IDs to match whatever audience / client their API gateway expects (e.g. Plat5 often uses audience `plat5`).
 
 ## Auth flows
 
@@ -57,8 +59,8 @@ Content-Type: application/json
 | Field | Required | Notes |
 |-------|----------|--------|
 | `email` | yes | Lowercased; `getOrCreateUser(password, email)` → stable ULID |
-| `client_id` | no | Defaults to the first entry in `AUTH_ALLOWED_CLIENTS`; must be in `AUTH_ALLOWED_CLIENTS` |
-| `audience` | no | Defaults to `client_id`. When `AUTH_ALLOWED_AUDIENCES` is empty, must match `client_id`; when non-empty, must be in `AUTH_ALLOWED_AUDIENCES` |
+| `client_id` | no | Defaults to the first configured client; must be a configured client |
+| `audience` | no | Defaults to `client_id`. When that client's `audiences` is empty, must match `client_id`; when non-empty, must be in that client's `audiences` |
 
 Other fields, `name` among them, are ignored.
 

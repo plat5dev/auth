@@ -1,10 +1,10 @@
 import { hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "./crypto.ts";
 import { migrate } from "./db/migrate.ts";
-import { connect } from "./db/pool.ts";
+import { connect, type Sql } from "./db/pool.ts";
 import { UsersStore } from "./db/users.ts";
 import { InvitesStore, isValidEmail, normalizeEmail, parseTtlMs } from "./invites.ts";
 import { PostgresOAuthStore } from "./oauth/store.ts";
-import { parsePublicIssuerUrl } from "./public-issuer.ts";
+import { formatPublicIssuerUrl, parsePublicIssuerUrl } from "./public-issuer.ts";
 
 function usage(): never {
   console.error(`Plat5 Auth Admin CLI
@@ -44,7 +44,60 @@ export function parseInviteCreateArgs(args: string[]): { email?: string; ttl?: s
   return { email, ttl };
 }
 
+export async function resolvePasswordInput(
+  argPassword: string | undefined,
+  envPassword: string | undefined,
+  readStdin: () => Promise<string>,
+): Promise<string> {
+  if (argPassword !== undefined) return argPassword;
+  if (envPassword !== undefined && envPassword !== "") return envPassword;
+  return readStdin();
+}
+
+async function readTtyPassword(): Promise<string> {
+  process.stdout.write("Password (min 8 chars): ");
+  const stdin = process.stdin;
+  const wasRaw = Boolean(stdin.isRaw);
+  stdin.setRawMode(true);
+  stdin.resume();
+
+  return new Promise<string>((resolve) => {
+    let buffer = "";
+    const cleanup = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode(wasRaw);
+      stdin.pause();
+    };
+    const onData = (chunk: Buffer | string) => {
+      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for (const ch of str) {
+        if (ch === "\u0003") {
+          // Ctrl+C
+          cleanup();
+          process.stdout.write("\n");
+          process.exit(130);
+        } else if (ch === "\r" || ch === "\n") {
+          cleanup();
+          process.stdout.write("\n");
+          resolve(buffer);
+          return;
+        } else if (ch === "\u007f" || ch === "\b") {
+          if (buffer.length > 0) {
+            buffer = buffer.slice(0, -1);
+          }
+        } else {
+          buffer += ch;
+        }
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
 async function readStdinLine(): Promise<string> {
+  if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+    return readTtyPassword();
+  }
   if (process.stdin.isTTY) {
     process.stdout.write("Password (min 8 chars): ");
   }
@@ -57,6 +110,47 @@ async function readStdinLine(): Promise<string> {
     }
   }
   return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+export async function deleteUserAccount(sql: Sql, rawEmail: string): Promise<string> {
+  const email = normalizeEmail(rawEmail);
+  await sql.begin(async (tx) => {
+    const identities = await tx<{ user_id: string }[]>`
+      SELECT user_id FROM user_identities WHERE provider = 'password' AND identifier = ${email}
+    `;
+    await tx`DELETE FROM password_credentials WHERE email = ${email}`;
+    for (const row of identities) {
+      await tx`
+        UPDATE refresh_token_families
+        SET revoked_at = COALESCE(revoked_at, now())
+        WHERE family_id IN (SELECT DISTINCT family_id FROM refresh_tokens WHERE user_id = ${row.user_id})
+          AND revoked_at IS NULL
+      `;
+      await tx`
+        UPDATE refresh_tokens
+        SET revoked_at = now()
+        WHERE user_id = ${row.user_id} AND revoked_at IS NULL
+      `;
+    }
+    await tx`
+      UPDATE refresh_token_families
+      SET revoked_at = COALESCE(revoked_at, now())
+      WHERE family_id IN (SELECT DISTINCT family_id FROM refresh_tokens WHERE email = ${email})
+        AND revoked_at IS NULL
+    `;
+    await tx`
+      UPDATE refresh_tokens
+      SET revoked_at = now()
+      WHERE email = ${email} AND revoked_at IS NULL
+    `;
+    await tx`DELETE FROM auth_codes WHERE email = ${email}`;
+    await tx`DELETE FROM verification_codes WHERE email = ${email}`;
+    await tx`DELETE FROM auth_invites WHERE email = ${email} AND used_at IS NULL`;
+    await tx`
+      DELETE FROM user_identities WHERE provider = 'password' AND identifier = ${email}
+    `;
+  });
+  return email;
 }
 
 async function main() {
@@ -78,7 +172,7 @@ async function main() {
         console.error(`Invalid email: ${rawEmail}`);
         process.exit(1);
       }
-      const password = args[1] ?? process.env.USER_PASSWORD ?? (await readStdinLine());
+      const password = await resolvePasswordInput(args[1], process.env.USER_PASSWORD, readStdinLine);
       if (!password || password.length < MIN_PASSWORD_LENGTH) {
         console.error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
         process.exit(1);
@@ -110,19 +204,7 @@ async function main() {
     } else if (command === "user:delete") {
       const rawEmail = args[0];
       if (!rawEmail) usage();
-      const email = normalizeEmail(rawEmail);
-      const identities = await sql<{ user_id: string }[]>`
-        SELECT user_id FROM user_identities WHERE provider = 'password' AND identifier = ${email}
-      `;
-      await store.deletePassword(email);
-      for (const row of identities) {
-        await store.revokeUserRefreshTokens(row.user_id);
-      }
-      await store.revokeRefreshTokensByEmail(email);
-      await store.deleteUserCodesByEmail(email);
-      await sql`
-        DELETE FROM user_identities WHERE provider = 'password' AND identifier = ${email}
-      `;
+      const email = await deleteUserAccount(sql, rawEmail);
       console.log(`Removed password login for ${email}`);
     } else if (command === "invite:create") {
       let parsed: { email?: string; ttl?: string };
@@ -134,8 +216,10 @@ async function main() {
       }
       const ttlMs = parseTtlMs(parsed.ttl);
       const created = await invites.createInvite({ email: parsed.email, ttlMs });
-      const issuerBase =
-        parsePublicIssuerUrl(process.env)?.origin ?? `http://localhost:${process.env.PORT ?? 5000}`;
+      const parsedIssuer = parsePublicIssuerUrl(process.env);
+      const issuerBase = parsedIssuer
+        ? formatPublicIssuerUrl(parsedIssuer)
+        : `http://localhost:${process.env.PORT ?? 5000}`;
       const url = `${issuerBase}/invite/${created.token}`;
       console.log(`Invite ID:  ${created.id}`);
       if (created.email) console.log(`Email:      ${created.email}`);

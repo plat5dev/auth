@@ -1,12 +1,24 @@
 import type { ColorScheme, Theme } from "./theme.ts";
 
-export const HTML_SECURITY_HEADERS: Record<string, string> = {
-  "X-Frame-Options": "DENY",
-  "Content-Security-Policy":
-    "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'",
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer",
-};
+const BASE_CSP_PREFIX =
+  "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:";
+
+export function buildHtmlSecurityHeaders(opts?: {
+  formActionOrigins?: string[];
+}): Record<string, string> {
+  const extraOrigins = (opts?.formActionOrigins ?? []).filter(Boolean);
+  const uniqueOrigins = [...new Set(extraOrigins)];
+  const formAction =
+    uniqueOrigins.length > 0 ? `'self' ${uniqueOrigins.join(" ")}` : "'self'";
+  return {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": `${BASE_CSP_PREFIX}; form-action ${formAction}; frame-ancestors 'none'`,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  };
+}
+
+export const HTML_SECURITY_HEADERS: Record<string, string> = buildHtmlSecurityHeaders();
 
 /**
  * Rejects browser cross-origin POSTs when `Sec-Fetch-Site` or `Origin` is present.

@@ -26,13 +26,20 @@ describe("public-issuer", () => {
     expect(resolveIssuerUrl(new Request(`${CONTAINER_ORIGIN}/token`), parsed)).toBe(PUBLIC_ISSUER);
   });
 
-  test("throws on invalid URL or non-http(s) scheme", () => {
+  test("throws on invalid URL, non-http(s) scheme, or path/query/hash/userinfo", () => {
     for (const bad of [
       "not-a-url",
       "auth.example.com",
       "ftp://auth.example.com",
       "javascript:alert(1)",
       "file:///etc/passwd",
+      "https://auth.example.com/auth",
+      "https://auth.example.com//",
+      "https://auth.example.com?foo=bar",
+      "https://auth.example.com?",
+      "https://auth.example.com#frag",
+      "https://auth.example.com#",
+      "https://user:pass@auth.example.com",
     ]) {
       expect(() => parsePublicIssuerUrl({ PUBLIC_ISSUER_URL: bad })).toThrow(
         "Invalid PUBLIC_ISSUER_URL",

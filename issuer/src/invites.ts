@@ -134,7 +134,7 @@ export class InvitesStore implements InviteRepo {
         return { status: "invalid" };
       }
 
-      const targetEmail = invite.email ? normalizeEmail(invite.email) : email;
+      const targetEmail = normalizeEmail(invite.email ?? email);
       const inserted = await tx<{ email: string }[]>`
         INSERT INTO password_credentials (email, password_hash, updated_at)
         VALUES (${targetEmail}, ${passwordHash}, now())

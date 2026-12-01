@@ -36,10 +36,13 @@ export interface RefreshTokenRecord {
   revoked_at: Date | null;
 }
 
+export const MAX_REFRESH_FAMILY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
 export type RotateRefreshTokenResult =
   | { status: "ok"; record: RefreshTokenRecord }
   | { status: "reused"; family_id: string }
   | { status: "client_mismatch" }
+  | { status: "client_not_allowed" }
   | { status: "inactive_user" }
   | { status: "invalid" };
 
@@ -59,6 +62,7 @@ export interface VerificationCodeRecord {
 
 export interface PasswordCredentialsRepo {
   setPassword(email: string, passwordHash: string): Promise<void>;
+  updatePassword(email: string, passwordHash: string): Promise<boolean>;
   createPasswordIfAbsent(email: string, passwordHash: string): Promise<boolean>;
   getPasswordHash(email: string): Promise<string | null>;
   deletePassword(email: string): Promise<void>;
@@ -67,7 +71,7 @@ export interface PasswordCredentialsRepo {
 export interface OAuthStore extends PasswordCredentialsRepo {
   createSession(input: Omit<AuthSession, "id"> & { id: string }): Promise<void>;
   getSession(id: string): Promise<AuthSession | null>;
-  deleteSession(id: string): Promise<void>;
+  consumeSession(id: string): Promise<boolean>;
 
   createVerificationCode(input: {
     purpose: VerificationPurpose;
@@ -108,6 +112,8 @@ export interface OAuthStore extends PasswordCredentialsRepo {
     nextTokenHash: string;
     nextExpiresAt: Date;
     clientId?: string;
+    isAllowed?: (record: Pick<RefreshTokenRecord, "client_id" | "audience">) => boolean;
+    maxFamilyTtlMs?: number;
   }): Promise<RotateRefreshTokenResult>;
   revokeRefreshFamily(familyId: string): Promise<void>;
   revokeUserRefreshTokens(userId: string): Promise<void>;
@@ -128,6 +134,16 @@ export class PostgresOAuthStore implements OAuthStore {
         SET password_hash = EXCLUDED.password_hash,
             updated_at = now()
     `;
+  }
+
+  async updatePassword(email: string, passwordHash: string): Promise<boolean> {
+    const rows = await this.sql<{ email: string }[]>`
+      UPDATE password_credentials
+      SET password_hash = ${passwordHash}, updated_at = now()
+      WHERE email = ${email}
+      RETURNING email
+    `;
+    return rows.length > 0;
   }
 
   async createPasswordIfAbsent(email: string, passwordHash: string): Promise<boolean> {
@@ -174,8 +190,13 @@ export class PostgresOAuthStore implements OAuthStore {
     return rows[0] ?? null;
   }
 
-  async deleteSession(id: string): Promise<void> {
-    await this.sql`DELETE FROM auth_sessions WHERE id = ${id}`;
+  async consumeSession(id: string): Promise<boolean> {
+    const rows = await this.sql<{ id: string }[]>`
+      DELETE FROM auth_sessions
+      WHERE id = ${id} AND expires_at > now()
+      RETURNING id
+    `;
+    return rows.length > 0;
   }
 
   async createVerificationCode(input: {
@@ -191,7 +212,7 @@ export class PostgresOAuthStore implements OAuthStore {
       // Invalidate any prior unused codes for the same purpose + email + session.
       await tx`
         UPDATE verification_codes
-        SET used_at = now()
+        SET used_at = now(), password_hash = NULL
         WHERE purpose = ${input.purpose}
           AND email = ${input.email}
           AND session_id = ${input.session_id}
@@ -255,7 +276,7 @@ export class PostgresOAuthStore implements OAuthStore {
   async consumeVerificationCode(id: string): Promise<boolean> {
     const rows = await this.sql<{ id: string }[]>`
       UPDATE verification_codes
-      SET used_at = now()
+      SET used_at = now(), password_hash = NULL
       WHERE id = ${id} AND used_at IS NULL AND expires_at > now()
       RETURNING id
     `;
@@ -308,7 +329,10 @@ export class PostgresOAuthStore implements OAuthStore {
     nextTokenHash: string;
     nextExpiresAt: Date;
     clientId?: string;
+    isAllowed?: (record: Pick<RefreshTokenRecord, "client_id" | "audience">) => boolean;
+    maxFamilyTtlMs?: number;
   }): Promise<RotateRefreshTokenResult> {
+    const maxFamilyTtlMs = input.maxFamilyTtlMs ?? MAX_REFRESH_FAMILY_TTL_MS;
     return this.sql.begin(async (tx) => {
       const lookup = await tx<{ family_id: string }[]>`
         SELECT family_id
@@ -322,8 +346,16 @@ export class PostgresOAuthStore implements OAuthStore {
       }
 
       // Serialize rotation and replay revocation per family.
-      const families = await tx<{ family_id: string; revoked_at: Date | null; expires_at: Date }[]>`
-        SELECT family_id, revoked_at, expires_at
+      const families = await tx<
+        {
+          family_id: string;
+          revoked_at: Date | null;
+          expires_at: Date;
+          created_at: Date;
+          db_now: Date;
+        }[]
+      >`
+        SELECT family_id, revoked_at, expires_at, created_at, now() AS db_now
         FROM refresh_token_families
         WHERE family_id = ${familyId}
         FOR UPDATE
@@ -333,8 +365,9 @@ export class PostgresOAuthStore implements OAuthStore {
         return { status: "invalid" };
       }
 
-      const tokens = await tx<RefreshTokenRecord[]>`
-        SELECT token_hash, family_id, user_id, email, client_id, audience, expires_at, revoked_at
+      const tokens = await tx<(RefreshTokenRecord & { expired: boolean })[]>`
+        SELECT token_hash, family_id, user_id, email, client_id, audience, expires_at, revoked_at,
+               (expires_at <= now()) AS expired
         FROM refresh_tokens
         WHERE token_hash = ${input.tokenHash}
         FOR UPDATE
@@ -358,12 +391,18 @@ export class PostgresOAuthStore implements OAuthStore {
         return { status: "reused", family_id: familyId };
       }
 
-      if (record.expires_at.getTime() <= Date.now()) {
+      const dbNowMs = family.db_now.getTime();
+      const familyCapMs = family.created_at.getTime() + maxFamilyTtlMs;
+      if (record.expired || familyCapMs <= dbNowMs) {
         return { status: "invalid" };
       }
 
       if (input.clientId && record.client_id !== input.clientId) {
         return { status: "client_mismatch" };
+      }
+
+      if (input.isAllowed && !input.isAllowed(record)) {
+        return { status: "client_not_allowed" };
       }
 
       const creds = await tx<{ email: string }[]>`
@@ -386,6 +425,12 @@ export class PostgresOAuthStore implements OAuthStore {
         return { status: "inactive_user" };
       }
 
+      const cappedNextExpiresAt = new Date(Math.min(input.nextExpiresAt.getTime(), familyCapMs));
+      const familyCapDate = new Date(familyCapMs);
+      if (cappedNextExpiresAt.getTime() <= dbNowMs) {
+        return { status: "invalid" };
+      }
+
       await tx`
         UPDATE refresh_tokens
         SET revoked_at = now()
@@ -393,7 +438,7 @@ export class PostgresOAuthStore implements OAuthStore {
       `;
       await tx`
         UPDATE refresh_token_families
-        SET expires_at = GREATEST(expires_at, ${input.nextExpiresAt})
+        SET expires_at = LEAST(GREATEST(expires_at, ${cappedNextExpiresAt}), ${familyCapDate})
         WHERE family_id = ${familyId}
       `;
       await tx`
@@ -401,7 +446,7 @@ export class PostgresOAuthStore implements OAuthStore {
           token_hash, family_id, user_id, email, client_id, audience, expires_at
         ) VALUES (
           ${input.nextTokenHash}, ${record.family_id}, ${record.user_id}, ${record.email},
-          ${record.client_id}, ${record.audience}, ${input.nextExpiresAt}
+          ${record.client_id}, ${record.audience}, ${cappedNextExpiresAt}
         )
       `;
 
@@ -505,11 +550,19 @@ export class MemoryOAuthStore implements OAuthStore {
   readonly sessions = new Map<string, AuthSession>();
   readonly verifications: VerificationCodeRecord[] = [];
   readonly codes = new Map<string, AuthCodeRecord>();
-  readonly families = new Map<string, { revoked_at: Date | null; expires_at: Date }>();
+  readonly families = new Map<
+    string,
+    { revoked_at: Date | null; expires_at: Date; created_at: Date }
+  >();
   readonly refreshes = new Map<string, RefreshTokenRecord>();
 
   async setPassword(email: string, passwordHash: string): Promise<void> {
     this.passwords.set(email, passwordHash);
+  }
+  async updatePassword(email: string, passwordHash: string): Promise<boolean> {
+    if (!this.passwords.has(email)) return false;
+    this.passwords.set(email, passwordHash);
+    return true;
   }
   async createPasswordIfAbsent(email: string, passwordHash: string): Promise<boolean> {
     if (this.passwords.has(email)) return false;
@@ -531,7 +584,9 @@ export class MemoryOAuthStore implements OAuthStore {
     if (!s || s.expires_at.getTime() <= Date.now()) return null;
     return s;
   }
-  async deleteSession(id: string): Promise<void> {
+  async consumeSession(id: string): Promise<boolean> {
+    const s = this.sessions.get(id);
+    if (!s || s.expires_at.getTime() <= Date.now()) return false;
     this.sessions.delete(id);
     // Mirror ON DELETE CASCADE on verification_codes.session_id.
     for (let i = this.verifications.length - 1; i >= 0; i--) {
@@ -539,6 +594,7 @@ export class MemoryOAuthStore implements OAuthStore {
         this.verifications.splice(i, 1);
       }
     }
+    return true;
   }
 
   async createVerificationCode(input: {
@@ -557,6 +613,7 @@ export class MemoryOAuthStore implements OAuthStore {
         !v.used_at
       ) {
         v.used_at = new Date();
+        v.password_hash = null;
       }
     }
     const id = ulid();
@@ -611,6 +668,7 @@ export class MemoryOAuthStore implements OAuthStore {
     const v = this.verifications.find((x) => x.id === id);
     if (!v || v.used_at || v.expires_at.getTime() <= Date.now()) return false;
     v.used_at = new Date();
+    v.password_hash = null;
     return true;
   }
 
@@ -627,7 +685,11 @@ export class MemoryOAuthStore implements OAuthStore {
 
   async createRefreshToken(t: Omit<RefreshTokenRecord, "revoked_at">): Promise<void> {
     if (!this.families.has(t.family_id)) {
-      this.families.set(t.family_id, { revoked_at: null, expires_at: t.expires_at });
+      this.families.set(t.family_id, {
+        revoked_at: null,
+        expires_at: t.expires_at,
+        created_at: new Date(),
+      });
     }
     this.refreshes.set(t.token_hash, { ...t, revoked_at: null });
   }
@@ -637,7 +699,10 @@ export class MemoryOAuthStore implements OAuthStore {
     nextTokenHash: string;
     nextExpiresAt: Date;
     clientId?: string;
+    isAllowed?: (record: Pick<RefreshTokenRecord, "client_id" | "audience">) => boolean;
+    maxFamilyTtlMs?: number;
   }): Promise<RotateRefreshTokenResult> {
+    const maxFamilyTtlMs = input.maxFamilyTtlMs ?? MAX_REFRESH_FAMILY_TTL_MS;
     const t = this.refreshes.get(input.tokenHash);
     if (!t) return { status: "invalid" };
     const family = this.families.get(t.family_id);
@@ -647,21 +712,33 @@ export class MemoryOAuthStore implements OAuthStore {
       await this.revokeRefreshFamily(t.family_id);
       return { status: "reused", family_id: t.family_id };
     }
-    if (t.expires_at.getTime() <= Date.now()) {
+    const nowMs = Date.now();
+    const familyCapMs = family.created_at.getTime() + maxFamilyTtlMs;
+    if (t.expires_at.getTime() <= nowMs || familyCapMs <= nowMs) {
       return { status: "invalid" };
     }
     if (input.clientId && t.client_id !== input.clientId) {
       return { status: "client_mismatch" };
+    }
+    if (input.isAllowed && !input.isAllowed(t)) {
+      return { status: "client_not_allowed" };
     }
     if (!this.passwords.has(t.email)) {
       await this.revokeRefreshFamily(t.family_id);
       return { status: "inactive_user" };
     }
 
-    t.revoked_at = new Date();
-    if (input.nextExpiresAt.getTime() > family.expires_at.getTime()) {
-      family.expires_at = input.nextExpiresAt;
+    const cappedNextExpiresAt = new Date(Math.min(input.nextExpiresAt.getTime(), familyCapMs));
+    if (cappedNextExpiresAt.getTime() <= nowMs) {
+      return { status: "invalid" };
     }
+
+    t.revoked_at = new Date();
+    const nextFamilyExpiryMs = Math.min(
+      Math.max(family.expires_at.getTime(), cappedNextExpiresAt.getTime()),
+      familyCapMs,
+    );
+    family.expires_at = new Date(nextFamilyExpiryMs);
     this.refreshes.set(input.nextTokenHash, {
       token_hash: input.nextTokenHash,
       family_id: t.family_id,
@@ -669,7 +746,7 @@ export class MemoryOAuthStore implements OAuthStore {
       email: t.email,
       client_id: t.client_id,
       audience: t.audience,
-      expires_at: input.nextExpiresAt,
+      expires_at: cappedNextExpiresAt,
       revoked_at: null,
     });
     return { status: "ok", record: t };

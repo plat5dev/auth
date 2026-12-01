@@ -18,10 +18,17 @@ export function parsePublicIssuerUrl(
   }
   if (
     (publicUrl.protocol !== "http:" && publicUrl.protocol !== "https:") ||
-    !publicUrl.host
+    !publicUrl.host ||
+    publicUrl.username !== "" ||
+    publicUrl.password !== "" ||
+    publicUrl.pathname !== "/" ||
+    publicUrl.search !== "" ||
+    publicUrl.hash !== "" ||
+    raw.includes("?") ||
+    raw.includes("#")
   ) {
     throw new Error(
-      `Invalid PUBLIC_ISSUER_URL ${JSON.stringify(raw)}: want an http:// or https:// URL`,
+      `Invalid PUBLIC_ISSUER_URL ${JSON.stringify(raw)}: want a bare http:// or https:// origin without path, query, or fragment`,
     );
   }
   return publicUrl;

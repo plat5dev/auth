@@ -23,7 +23,7 @@ Postgres DB `auth`. Relying parties reach JWKS via the published host URL. Do no
 Pull the published image (`ghcr.io/plat5dev/auth:${AUTH_VERSION}`; tags from this repo’s `v*` releases):
 
 ```bash
-cp .env.template .env   # set secrets + AUTH_VERSION=v0.4.4
+cp .env.template .env   # set secrets + AUTH_VERSION=v0.5.0
 docker compose -f docker-compose.prod.yml --env-file .env up -d
 ```
 
@@ -33,7 +33,7 @@ Build the issuer image from this checkout instead of pulling:
 docker compose -f docker-compose.prod.yml -f docker-compose.prod.build.yml --env-file .env up --build -d
 ```
 
-Required: `POSTGRES_PASSWORD`, `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, `PUBLIC_ISSUER_URL` (pins JWT `iss` / authorization server metadata behind a proxy), `AUTH_ALLOWED_REDIRECT_URIS`. Binds `127.0.0.1:5000` by default (override with `AUTH_BIND_ADDR`); terminate TLS in a reverse proxy on the host. Optional: other `SMTP_*`, client/audience/origin allowlists, `AUTH_TOKEN_EMAIL`, `OTEL_*`, `AUTH_THEME_FILE` (Theme JSON; bind-mount the file, e.g. `./theme.json:/config/theme.json:ro` and `AUTH_THEME_FILE=/config/theme.json`).
+Required: `POSTGRES_PASSWORD`, `PUBLIC_ISSUER_URL` (bare origin that pins JWT `iss` / authorization server metadata behind a proxy), `AUTH_ALLOWED_REDIRECT_URIS` (or `AUTH_CLIENTS_FILE` for multi-client setups), and `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` (unless `AUTH_DISABLE_SIGNUP=true` for closed invite/CLI onboarding). Binds `127.0.0.1:5000` by default (override with `AUTH_BIND_ADDR`); terminate TLS in a reverse proxy on the host and set `TRUSTED_PROXIES` to the proxy's IP/CIDR so rate limiting keys on real client IPs. Optional: other `SMTP_*`, client/audience/origin allowlists, `AUTH_CLIENTS_FILE`, `AUTH_DISABLE_SIGNUP`, `AUTH_TOKEN_EMAIL`, `OTEL_*`, `AUTH_THEME_FILE` (Theme JSON; bind-mount the file, e.g. `./theme.json:/config/theme.json:ro` and `AUTH_THEME_FILE=/config/theme.json`).
 
 **Mail is not bundled.** Set `SMTP_*` to any SMTP server (hosted provider, or a host-published local MTA). The issuer gives up on an unreachable server after 10 s (connect and greeting; 30 s socket idle); the user sees "Sign-up is temporarily unavailable." and the cause is in the issuer log. Host SMTP: `SMTP_HOST=host.docker.internal` (prod compose already sets `extra_hosts: ["host.docker.internal:host-gateway"]` on the issuer).
 

@@ -252,6 +252,7 @@ describe("invites flow", () => {
     expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(getRes.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(getRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    expect(getRes.headers.get("Content-Security-Policy")).toContain("form-action 'self';");
 
     // Cross-origin POST rejected with 403
     const crossOriginRes = await handleInvite(

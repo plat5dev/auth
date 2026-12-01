@@ -118,7 +118,7 @@ CREATE INDEX IF NOT EXISTS refresh_tokens_revoked_at_idx
 -- 6-digit email verification codes for self-service registration and password reset.
 CREATE TABLE IF NOT EXISTS verification_codes (
     id             TEXT PRIMARY KEY,
-    purpose        TEXT NOT NULL,
+    purpose        TEXT NOT NULL CHECK (purpose IN ('register', 'reset')),
     email          TEXT NOT NULL,
     session_id     TEXT NOT NULL REFERENCES auth_sessions (id) ON DELETE CASCADE,
     code_hash      TEXT NOT NULL,

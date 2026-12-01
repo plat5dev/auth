@@ -5,7 +5,7 @@ import { devModeEnabled } from "./dev/mode.ts";
 import type { StructuredLogger } from "./logger.ts";
 
 export const SMTP_REQUIRED_MESSAGE =
-  "SMTP_HOST, SMTP_USER, and SMTP_PASS must be set to send login codes (AUTH_DEV_MODE=true logs them instead, for local dev only)";
+  "SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM must be set to send login codes (AUTH_DEV_MODE=true logs them instead, for local dev only)";
 
 export type SendCodeDeps = {
   smtpConfigured: () => boolean;

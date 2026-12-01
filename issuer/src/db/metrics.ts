@@ -16,8 +16,8 @@ export interface DbMetrics {
 const DURATION_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1];
 
 /**
- * Shared DB metric instruments on a single meter so PostgresStorage and
- * UsersStore emit one unified Prometheus metric family per metric name.
+ * Shared DB metric instruments on a single meter so Postgres stores
+ * emit one unified Prometheus metric family per metric name.
  * Must be called after `startTelemetry()` so it binds to the active MeterProvider.
  */
 export function createDbMetrics(): DbMetrics {

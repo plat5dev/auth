@@ -1,4 +1,6 @@
 import { ulid } from "ulid";
+import { TrustedProxies } from "../client-ip.ts";
+import type { ClientRegistry } from "../clients.ts";
 import {
   constantTimeEqual,
   generateSixDigitCode,
@@ -18,12 +20,18 @@ import { ACCESS_TOKEN_TTL_SECS, signAccessToken, type SigningKeyStore } from "..
 import { resolveIssuerUrl } from "../public-issuer.ts";
 import { MemoryRateLimiter, type RateLimiter } from "../rate-limit.ts";
 import type { Theme } from "../theme.ts";
-import { escapeHtml, HTML_SECURITY_HEADERS, isCrossOriginPost, renderAuthPage } from "../ui.ts";
-import type { AuthSession, OAuthStore } from "./store.ts";
+import {
+  buildHtmlSecurityHeaders,
+  escapeHtml,
+  HTML_SECURITY_HEADERS,
+  isCrossOriginPost,
+  renderAuthPage,
+} from "../ui.ts";
+import { MAX_REFRESH_FAMILY_TTL_MS, type AuthSession, type OAuthStore } from "./store.ts";
 
 const SESSION_COOKIE_HTTP = "plat5_auth_session";
 const SESSION_COOKIE_HTTPS = "__Host-plat5_auth_session";
-const SESSION_TTL_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 20 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const VERIFICATION_CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_VERIFICATION_ATTEMPTS = 5;
@@ -53,14 +61,18 @@ export interface OAuthHandlerDeps {
   displayName: string;
   theme: Theme;
   publicIssuerUrl: URL | null;
-  allowedClients: string[];
-  allowedRedirectURIs: string[];
-  allowedAudiences: string[];
+  clients: ClientRegistry;
   disableSignup: boolean;
   hidePasswordReset: boolean;
   tokenEmail: boolean;
-  /** Optional rate limiter; omitted uses default in-memory limiter, `null` disables rate limiting. */
+  /** Trusted reverse proxy CIDRs for `X-Forwarded-For` client IP resolution. Empty = trust no proxies. */
+  trustedProxies?: TrustedProxies;
+  /** Optional rate limiter applied to both dimensions when explicit per-dimension limiters are not supplied; `null` disables rate limiting. */
   rateLimiter?: RateLimiter | null;
+  /** Optional dedicated IP-dimension rate limiter (defaults to its own in-memory instance). */
+  ipRateLimiter?: RateLimiter | null;
+  /** Optional dedicated email-dimension rate limiter (defaults to its own in-memory instance). */
+  emailRateLimiter?: RateLimiter | null;
   onDecision?: (outcome: "allow" | "deny", detail: {
     clientId: string;
     redirectUri: string;
@@ -73,11 +85,21 @@ export interface OAuthHandlerDeps {
   onAuthFailure?: (reason: string) => void;
 }
 
+function sessionFormActionHeaders(session: AuthSession): Record<string, string> {
+  try {
+    const origin = new URL(session.redirect_uri).origin;
+    return buildHtmlSecurityHeaders({ formActionOrigins: [origin] });
+  } catch {
+    return HTML_SECURITY_HEADERS;
+  }
+}
+
 function htmlResponse(
   html: string,
   status: number,
   requestId: string,
   extraHeaders?: Record<string, string>,
+  securityHeaders: Record<string, string> = HTML_SECURITY_HEADERS,
 ): Response {
   return new Response(html, {
     status,
@@ -85,7 +107,7 @@ function htmlResponse(
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Request-ID": requestId,
-      ...HTML_SECURITY_HEADERS,
+      ...securityHeaders,
       ...extraHeaders,
     },
   });
@@ -158,17 +180,6 @@ function clearSessionCookie(isHttps: boolean): string {
   return parts.join("; ");
 }
 
-function resolveClientIp(request: Request, clientIp?: string): string {
-  if (clientIp) return clientIp;
-  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) return cfIp;
-  const realIp = request.headers.get("X-Real-IP")?.trim();
-  if (realIp) return realIp;
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  if (xff) return xff;
-  return "unknown";
-}
-
 async function parseBodyParams(request: Request): Promise<URLSearchParams | null> {
   const ct = (request.headers.get("Content-Type") ?? "").toLowerCase();
   const text = await request.text();
@@ -189,7 +200,23 @@ async function parseBodyParams(request: Request): Promise<URLSearchParams | null
 }
 
 export function createOAuthHandler(deps: OAuthHandlerDeps) {
-  const rateLimiter = deps.rateLimiter === undefined ? new MemoryRateLimiter() : deps.rateLimiter;
+  const trustedProxies = deps.trustedProxies ?? TrustedProxies.empty();
+  const ipRateLimiter =
+    deps.ipRateLimiter !== undefined
+      ? deps.ipRateLimiter
+      : deps.rateLimiter !== undefined
+        ? deps.rateLimiter
+        : new MemoryRateLimiter();
+  const emailRateLimiter =
+    deps.emailRateLimiter !== undefined
+      ? deps.emailRateLimiter
+      : deps.rateLimiter !== undefined
+        ? deps.rateLimiter
+        : new MemoryRateLimiter();
+
+  function resolveClientIp(request: Request, clientIp?: string): string {
+    return trustedProxies.resolve(clientIp, request.headers.get("X-Forwarded-For"));
+  }
 
   function isSecure(request: Request): boolean {
     return resolveIssuerUrl(request, deps.publicIssuerUrl).startsWith("https://");
@@ -200,9 +227,10 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
     dimension: "ip" | "email",
     identifier: string,
   ): number | null {
-    if (!rateLimiter || !identifier) return null;
+    const limiter = dimension === "ip" ? ipRateLimiter : emailRateLimiter;
+    if (!limiter || !identifier) return null;
     const cfg = RATE_LIMITS[scope][dimension];
-    const result = rateLimiter.consume(`${scope}:${dimension}:${identifier}`, cfg.limit, cfg.windowMs);
+    const result = limiter.consume(`${scope}:${dimension}:${identifier}`, cfg.limit, cfg.windowMs);
     return result.allowed ? null : result.retryAfterSeconds;
   }
 
@@ -393,6 +421,10 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
     email: string,
     requestId: string,
   ): Promise<Response> {
+    const consumed = await deps.store.consumeSession(session.id);
+    if (!consumed) {
+      return renderSessionExpired(requestId);
+    }
     const userId = await deps.users.getOrCreateUser("password", email);
     const rawCode = randomToken(32);
     await deps.store.createAuthCode({
@@ -406,7 +438,6 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
       code_challenge_method: session.code_challenge_method,
       expires_at: new Date(Date.now() + AUTH_CODE_TTL_MS),
     });
-    await deps.store.deleteSession(session.id);
     deps.onAuthSuccess?.(userId);
 
     const target = new URL(session.redirect_uri);
@@ -427,7 +458,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
   }
 
   async function handleAuthorize(request: Request, url: URL, requestId: string): Promise<Response> {
-    if (request.method !== "GET" && request.method !== "HEAD") {
+    if (request.method !== "GET") {
       return oauthError(405, "invalid_request", "Method not allowed", requestId);
     }
     const clientId = url.searchParams.get("client_id")?.trim() ?? "";
@@ -440,24 +471,18 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
     const codeChallengeMethod = url.searchParams.get("code_challenge_method")?.trim() ?? "";
     const prompt = url.searchParams.get("prompt")?.trim() ?? "";
 
-    const clientAllowed = clientId !== "" && deps.allowedClients.includes(clientId);
-    const redirectAllowed = redirectUri !== "" && deps.allowedRedirectURIs.includes(redirectUri);
-    const audienceAllowed =
-      deps.allowedAudiences.length === 0
-        ? audience === null || audience === clientId
-        : audience !== null && deps.allowedAudiences.includes(audience);
-    const allowed = clientAllowed && redirectAllowed && audienceAllowed;
+    const decision = deps.clients.checkAuthorize(clientId, redirectUri, audience);
 
-    deps.onDecision?.(allowed ? "allow" : "deny", {
+    deps.onDecision?.(decision.allowed ? "allow" : "deny", {
       clientId,
       redirectUri,
       audience: audience ?? "",
-      clientAllowed,
-      redirectAllowed,
-      audienceAllowed,
+      clientAllowed: decision.clientAllowed,
+      redirectAllowed: decision.redirectAllowed,
+      audienceAllowed: decision.audienceAllowed,
     });
 
-    if (!allowed) {
+    if (!decision.allowed) {
       return oauthError(
         400,
         "invalid_request",
@@ -557,6 +582,14 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
       if (record.client_id !== clientId || record.redirect_uri !== redirectUri) {
         return oauthError(400, "invalid_grant", "Client or redirect_uri mismatch", requestId);
       }
+      if (!deps.clients.checkAuthorize(record.client_id, record.redirect_uri, record.audience).allowed) {
+        return oauthError(
+          400,
+          "invalid_grant",
+          "Client, redirect_uri, or audience is no longer allowed",
+          requestId,
+        );
+      }
       if (!codeVerifier || !verifyPkceS256(codeVerifier, record.code_challenge)) {
         return oauthError(400, "invalid_grant", "PKCE verification failed", requestId);
       }
@@ -615,6 +648,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
         nextTokenHash: sha256Hex(nextRefresh),
         nextExpiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS),
         clientId: clientId || undefined,
+        isAllowed: (rec) => deps.clients.checkRefresh(rec.client_id, rec.audience),
+        maxFamilyTtlMs: MAX_REFRESH_FAMILY_TTL_MS,
       });
 
       if (rotated.status === "reused") {
@@ -622,6 +657,14 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
       }
       if (rotated.status === "client_mismatch") {
         return oauthError(400, "invalid_grant", "Client mismatch", requestId);
+      }
+      if (rotated.status === "client_not_allowed") {
+        return oauthError(
+          400,
+          "invalid_grant",
+          "Client or audience is no longer allowed",
+          requestId,
+        );
       }
       if (rotated.status === "inactive_user") {
         return oauthError(400, "invalid_grant", "Account is no longer active", requestId);
@@ -720,12 +763,13 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
     if (pathname === "/login") {
       const session = await requireSession(request);
       if (!session) return renderSessionExpired(requestId);
+      const sessionSecHeaders = sessionFormActionHeaders(session);
 
       if (request.method === "GET") {
         const notice = url.searchParams.get("reset") === "1"
           ? "Your password has been updated. Sign in with your new password."
           : undefined;
-        return htmlResponse(renderLogin({ notice }), 200, requestId);
+        return htmlResponse(renderLogin({ notice }), 200, requestId, undefined, sessionSecHeaders);
       }
       if (request.method === "POST") {
         if (isCrossOriginPost(request, deps.publicIssuerUrl)) {
@@ -739,6 +783,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(ipRetry) },
+            sessionSecHeaders,
           );
         }
 
@@ -753,6 +798,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(emailRetry) },
+            sessionSecHeaders,
           );
         }
 
@@ -773,6 +819,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderLogin({ email, error: "Invalid email or password." }),
             401,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         return completeAuthorization(request, session, email, requestId);
@@ -799,9 +847,10 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
 
       const session = await requireSession(request);
       if (!session) return renderSessionExpired(requestId);
+      const sessionSecHeaders = sessionFormActionHeaders(session);
 
       if (pathname === "/register" && request.method === "GET") {
-        return htmlResponse(renderRegister({}), 200, requestId);
+        return htmlResponse(renderRegister({}), 200, requestId, undefined, sessionSecHeaders);
       }
 
       if (pathname === "/register" && request.method === "POST") {
@@ -816,6 +865,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(ipRetry) },
+            sessionSecHeaders,
           );
         }
 
@@ -829,6 +879,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: "Please enter a valid email address." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         const emailRetry = checkRateLimit("register", "email", email);
@@ -838,6 +890,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(emailRetry) },
+            sessionSecHeaders,
           );
         }
         if (password.length < MIN_PASSWORD_LENGTH) {
@@ -845,6 +898,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: "Password must be at least 8 characters." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         if (password.length > MAX_PASSWORD_LENGTH) {
@@ -852,6 +907,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters.` }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         if (password !== confirm) {
@@ -859,6 +916,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: "Passwords do not match." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         const existing = await deps.store.getPasswordHash(email);
@@ -867,6 +926,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: "An account with this email already exists. Try signing in." }),
             409,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
 
@@ -889,12 +950,20 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
               renderRegister({ email, error: error.clientMessage }),
               503,
               requestId,
+              undefined,
+              sessionSecHeaders,
             );
           }
           throw error;
         }
 
-        return htmlResponse(renderRegisterVerify({ email }), 200, requestId);
+        return htmlResponse(
+          renderRegisterVerify({ email }),
+          200,
+          requestId,
+          undefined,
+          sessionSecHeaders,
+        );
       }
 
       if (pathname === "/register/verify" && request.method === "POST") {
@@ -909,6 +978,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(ipRetry) },
+            sessionSecHeaders,
           );
         }
 
@@ -923,6 +993,7 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             429,
             requestId,
             { "Retry-After": String(emailRetry) },
+            sessionSecHeaders,
           );
         }
 
@@ -937,6 +1008,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegisterVerify({ email, error: "Verification code expired or too many attempts. Start again." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         if (!constantTimeEqual(sha256Hex(code), claimed.code_hash)) {
@@ -944,6 +1017,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegisterVerify({ email, error: "Invalid verification code." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         const consumed = await deps.store.consumeVerificationCode(claimed.id);
@@ -952,6 +1027,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegisterVerify({ email, error: "Verification code is no longer valid." }),
             400,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         const created = await deps.store.createPasswordIfAbsent(email, claimed.password_hash);
@@ -960,6 +1037,8 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             renderRegister({ email, error: "An account with this email already exists. Try signing in." }),
             409,
             requestId,
+            undefined,
+            sessionSecHeaders,
           );
         }
         return completeAuthorization(request, session, email, requestId);
@@ -1134,7 +1213,14 @@ export function createOAuthHandler(deps: OAuthHandlerDeps) {
             requestId,
           );
         }
-        await deps.store.setPassword(email, await hashPassword(password));
+        const updated = await deps.store.updatePassword(email, await hashPassword(password));
+        if (!updated) {
+          return htmlResponse(
+            renderResetVerify({ email, error: "Reset code is no longer valid." }),
+            400,
+            requestId,
+          );
+        }
         await deps.store.revokeRefreshTokensByEmail(email);
         return new Response(null, {
           status: 302,
