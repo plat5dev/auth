@@ -1,6 +1,13 @@
-# Optional override: build issuer from this repo instead of pulling GHCR.
+# Optional override: build issuer and auth-migrate from this repo instead of pulling GHCR.
 # docker compose -f docker-compose.prod.yml -f docker-compose.prod.build.yml --env-file .env up --build -d
 services:
+  auth-migrate:
+    build:
+      context: ../issuer
+      target: prod
+      args:
+        VERSION: ${AUTH_VERSION:-v0.5.1}
+        REVISION: ${AUTH_REVISION:-}
   issuer:
     build:
       context: ../issuer

@@ -20,8 +20,11 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-auth}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-auth}
+      AUTH_OWNER_PASSWORD: ${AUTH_OWNER_PASSWORD:?AUTH_OWNER_PASSWORD is required}
+      AUTH_APP_PASSWORD: ${AUTH_APP_PASSWORD:?AUTH_APP_PASSWORD is required}
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/01-auth-roles.sh:ro
     networks:
       - auth
     healthcheck:
@@ -32,6 +35,19 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  auth-migrate:
+    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:?set AUTH_VERSION}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://auth_owner:${AUTH_OWNER_PASSWORD:?AUTH_OWNER_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
+      APP_ROLE: auth_app
+    networks:
+      - auth
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   issuer:
     image: ghcr.io/plat5dev/auth:${AUTH_VERSION:?set AUTH_VERSION}
     labels:
@@ -41,7 +57,7 @@ services:
       # Loopback by default; terminate TLS in a reverse proxy on the host.
       - "${AUTH_BIND_ADDR:-127.0.0.1}:5000:5000"
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-auth}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
+      DATABASE_URL: postgres://auth_app:${AUTH_APP_PASSWORD:?AUTH_APP_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
       INTERNAL_PORT: 5001
       # BYO SMTP — required only for self-service registration / password reset.
       # Leave empty when running AUTH_DISABLE_SIGNUP=true (CLI + invite links).
@@ -78,8 +94,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      auth-migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "bun", "-e", "fetch('http://localhost:5001/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:5001/health/ready"]
       interval: 30s
       timeout: 10s
       retries: 3

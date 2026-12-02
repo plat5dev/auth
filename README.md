@@ -1,18 +1,18 @@
 # Plat5 Auth
 
-Optional **reference OAuth 2.0 issuer of signed JWT access tokens** (authorization code + PKCE, rotating refresh tokens, password + email verification codes, JWKS) for the Plat5 product family. Its tokens carry no name: a relying party like Plat5 owns names.
+Optional **reference OpenID Connect 1.0 + OAuth 2.0 issuer** (ES256 JWKS, OIDC discovery, `/userinfo`, authorization code + PKCE `S256`, `id_token`, rotating refresh tokens, password + email verification codes, invite onboarding) for the Plat5 product family. Written in Go as a single static binary (`serve`, `migrate`, `user`, `invite`).
 
-Self-contained: own compose network, own Postgres, own docs. Listens on `5000` (dev compose publishes it on host `5401`); relying parties point at the host/public URL like any external IdP.
+Self-contained: own compose network, own Postgres with least-privilege `auth_owner`/`auth_app` roles, own docs. Listens on `5000` (dev compose publishes host `5401`).
 
-Image: `ghcr.io/plat5dev/auth` (multi-arch). Tags are cut from **this** repo only: push a `v*` git tag → release workflow builds multi-arch and pushes. Pin with **`AUTH_VERSION`** (compose/CLI), independent of Plat5 runtime tags.
+Image: `ghcr.io/plat5dev/auth` (multi-arch). Pin with **`AUTH_VERSION`**, independent of Plat5 runtime tags.
 
 ## Layout
 
 | Path | Role |
 |------|------|
-| `issuer/` | Bun OAuth 2.0 issuer |
-| `compose/` | Dev + prod stacks (issuer + Postgres) |
-| `docs/` | OAuth surface, env, telemetry |
+| `issuer/` | Go OIDC 1.0 + OAuth 2.0 issuer (`serve`, `migrate`, `user`, `invite`) |
+| `compose/` | Dev + prod stacks (Postgres + `auth-migrate` + `issuer`) |
+| `docs/` | OIDC/OAuth surface, env, telemetry |
 
 ## Run (dev)
 
@@ -21,11 +21,13 @@ cd compose
 docker compose up --build
 ```
 
-- Auth UI / OAuth 2.0: `http://localhost:5401`
+- Auth UI / OIDC / OAuth 2.0: `http://localhost:5401`
+- OIDC Discovery: `http://localhost:5401/.well-known/openid-configuration`
 - JWKS: `http://localhost:5401/.well-known/jwks.json`
-- Dev: no mail — signup codes appear in issuer logs (needs `AUTH_DEV_MODE=true`, which dev compose sets)
-- Dev login: `AUTH_DEV_USERS=email:password,…` seeds password logins at boot (dev compose: `dev@example.com` / `password`). Only when `AUTH_DEV_MODE=true`
-- Dev mint: `POST /dev/token` with `{ "email": "…" }` → JWT + `user_id`. Only when `AUTH_DEV_MODE=true` (dev compose sets it; prod compose does not)
+- UserInfo: `http://localhost:5401/userinfo`
+- Dev: signup codes appear in issuer logs (`AUTH_DEV_MODE=true`)
+- Dev login: `AUTH_DEV_USERS=email:password,…` (dev compose: `dev@example.com` / `password`)
+- Dev mint: `POST /dev/token` with `{ "email": "…" }` → JWT + `user_id` (`AUTH_DEV_MODE=true` only)
 
 ## Prod (images)
 
@@ -37,27 +39,19 @@ docker compose -f docker-compose.prod.yml --env-file .env up -d
 
 Local image build: add `-f docker-compose.prod.build.yml` and `--build`. See [`compose/README.md`](compose/README.md).
 
-## Docs
+## Admin CLI
 
-| Doc | Contents |
-|-----|----------|
-| [`docs/oauth-surface.md`](docs/oauth-surface.md) | Endpoints, subjects, clients |
-| [`docs/env.md`](docs/env.md) | Environment variables |
-| [`docs/telemetry.md`](docs/telemetry.md) | Logs, traces, metrics |
-| [`issuer/README.md`](issuer/README.md) | Service dev details |
+Inside the running image (or local binary):
 
-## Wire to Plat5
-
-Plat5 accepts any issuer of signed JWT access tokens. Point gateway env at this issuer:
-
-| Plat5 env | Typical value |
-|-----------|----------------|
-| `AUTH_ISSUER` | Public issuer URL (e.g. `https://auth.example.com`) |
-| `AUTH_JWKS_URI` | URL the gateway container can fetch JWKS |
-| `AUTH_SUBJECT_CLAIM` | `sub` (standard JWT subject holding the user's stable ULID) |
-| `AUTH_ALLOWED_AUDIENCES` | e.g. `plat5` |
-
-Local dev: [`plat5dev/cli`](https://github.com/plat5dev/cli) runs Plat5 Auth as its `auth` module, on unless `plat5.local.yml` turns it off, in dev mode on `5401`. Self-host: [plat5dev/plat5 deploy](https://github.com/plat5dev/plat5/blob/master/docs/guides/deploy.md).
+```bash
+./auth migrate
+./auth user set alice@example.com
+./auth user list
+./auth user delete alice@example.com
+./auth invite create --email alice@example.com --ttl 7d
+./auth invite list
+./auth invite revoke <id>
+```
 
 ## License
 
