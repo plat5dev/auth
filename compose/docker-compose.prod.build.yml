@@ -6,12 +6,12 @@ services:
       context: ../issuer
       target: prod
       args:
-        VERSION: ${AUTH_VERSION:-v0.5.1}
+        VERSION: ${AUTH_VERSION:-v0.6.0}
         REVISION: ${AUTH_REVISION:-}
   issuer:
     build:
       context: ../issuer
       target: prod
       args:
-        VERSION: ${AUTH_VERSION:-v0.5.1}
+        VERSION: ${AUTH_VERSION:-v0.6.0}
         REVISION: ${AUTH_REVISION:-}
