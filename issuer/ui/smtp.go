@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/plat5dev/auth/config"
+	"github.com/plat5dev/auth/telemetry"
 )
 
 const (
@@ -41,23 +42,25 @@ type CodeSender func(ctx context.Context, email, code string) error
 //   - SMTP fully configured -> send via SMTP
 //   - SMTP incomplete + AUTH_DEV_MODE=true -> log code at INFO level (local dev only)
 //   - otherwise -> return ErrEmailDelivery without logging the code
-func NewCodeSender(cfg config.SMTPConfig, displayName string, devMode bool, logger *slog.Logger) CodeSender {
+func NewCodeSender(cfg config.SMTPConfig, displayName string, devMode bool, logger *slog.Logger, metrics *telemetry.Metrics) CodeSender {
 	return func(ctx context.Context, email, code string) error {
 		if cfg.Configured() {
 			subject, text := VerificationEmail(displayName, code)
 			if err := sendSMTP(ctx, cfg, email, subject, text); err != nil {
-				logger.Error("password challenge dispatch failed", "delivery_method", "email", "err", err)
+				logger.ErrorContext(ctx, "password challenge dispatch failed", "delivery_method", "email", "err", err)
 				return &ErrEmailDelivery{
 					ClientMessage: "Could not send verification email. Please try again shortly.",
 					Cause:         err,
 				}
 			}
-			logger.Info("password challenge dispatched", "delivery_method", "email")
+			metrics.RecordPasswordCode("email")
+			logger.InfoContext(ctx, "password challenge dispatched", "delivery_method", "email")
 			return nil
 		}
 		if devMode {
 			// AUTH_DEV_MODE only: lets local dev sign in without SMTP.
-			logger.Info("password challenge dispatched", "delivery_method", "log", "code", code)
+			metrics.RecordPasswordCode("log")
+			logger.InfoContext(ctx, "password challenge dispatched", "delivery_method", "log", "code", code)
 			return nil
 		}
 		return &ErrEmailDelivery{
@@ -88,7 +91,18 @@ func sendSMTP(ctx context.Context, cfg config.SMTPConfig, to, subject, body stri
 		return fmt.Errorf("smtp dial %s: %w", addr, err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(smtpSessionTimeout))
+
+	deadline := time.Now().Add(smtpSessionTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
+	// Abort any blocked SMTP read/write immediately if ctx is cancelled.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	client, err := smtp.NewClient(conn, cfg.Host)
 	if err != nil {

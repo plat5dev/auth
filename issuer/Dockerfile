@@ -20,7 +20,7 @@ CMD ["air", "-c", ".air.toml"]
 
 # ======================================================================
 # Builder Stage
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS builder
 
 WORKDIR /app
 
@@ -32,14 +32,16 @@ COPY . .
 
 ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/auth ./
+    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/auth ./
 
 # ======================================================================
-# Prod Stage
-FROM debian:bookworm-slim AS prod
+# Prod Stage (distroless static nonroot, UID 65532)
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS prod
 
 ARG VERSION=dev
-ARG REVISION=
+ARG REVISION=unknown
 ARG SOURCE=https://github.com/plat5dev/auth
 
 LABEL org.opencontainers.image.title="auth" \
@@ -49,19 +51,13 @@ LABEL org.opencontainers.image.title="auth" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="MIT"
 
-WORKDIR /app
+COPY --from=builder /out/auth /usr/local/bin/auth
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r app && useradd -r -g app app
-
-COPY --from=builder /out/auth ./auth
-
-USER app
+USER 65532:65532
 
 ENV PORT=5000
+ENV INTERNAL_PORT=5001
 EXPOSE 5000 5001
 
-ENTRYPOINT ["./auth"]
+ENTRYPOINT ["/usr/local/bin/auth"]
 CMD ["serve"]

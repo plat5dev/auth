@@ -5,12 +5,15 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/plat5dev/auth/config"
 )
 
 const baseCSPPrefix = "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:"
+
+var closeStyleRe = regexp.MustCompile(`(?i)</\s*style`)
 
 // BuildHTMLSecurityHeaders returns strict CSP + clickjacking + MIME headers for hosted auth pages.
 func BuildHTMLSecurityHeaders(formActionOrigins ...string) map[string]string {
@@ -65,19 +68,25 @@ func EscapeHTML(s string) string {
 	return html.EscapeString(s)
 }
 
+// SanitizeCSSValue removes characters that could break out of a CSS property value or <style> tag.
+func SanitizeCSSValue(v, fallback string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.ContainsAny(v, "<>;{}\r\n") || closeStyleRe.MatchString(v) {
+		return fallback
+	}
+	return v
+}
+
+// SanitizeStyleBlock neutralizes any closing </style> tag inside custom theme CSS.
+func SanitizeStyleBlock(css string) string {
+	return closeStyleRe.ReplaceAllString(css, `<\/style`)
+}
+
 func pickScheme(cs *config.ColorScheme, fallbackLight, fallbackDark string) (string, string) {
 	if cs == nil {
 		return fallbackLight, fallbackDark
 	}
-	l := cs.Light
-	if l == "" {
-		l = fallbackLight
-	}
-	d := cs.Dark
-	if d == "" {
-		d = fallbackDark
-	}
-	return l, d
+	return SanitizeCSSValue(cs.Light, fallbackLight), SanitizeCSSValue(cs.Dark, fallbackDark)
 }
 
 func radiusPx(radius string) string {
@@ -111,9 +120,10 @@ func RenderAuthPage(opts PageOptions) string {
 	if favicon == "" {
 		favicon = "/static/favicon.svg"
 	}
-	fontFamily := `"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif`
+	defaultFont := `"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif`
+	fontFamily := defaultFont
 	if opts.Theme.Font != nil && opts.Theme.Font.Family != "" {
-		fontFamily = opts.Theme.Font.Family
+		fontFamily = SanitizeCSSValue(opts.Theme.Font.Family, defaultFont)
 	}
 	radius := radiusPx(opts.Theme.Radius)
 	pageTitle := opts.Theme.Title
@@ -281,7 +291,7 @@ func RenderAuthPage(opts PageOptions) string {
 		bgLight, accLight, radius,
 		bgDark, accDark,
 		fontFamily,
-		opts.Theme.CSS,
+		SanitizeStyleBlock(opts.Theme.CSS),
 		logoHTML, opts.Body,
 	)
 }

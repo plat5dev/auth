@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /issuer
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /issuer
+    schedule:
+      interval: weekly

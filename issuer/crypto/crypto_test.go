@@ -1,8 +1,11 @@
 package crypto
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -23,6 +26,91 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	}
 	if VerifyPassword("super-secret-pass", "not-a-hash") {
 		t.Fatal("expected malformed hash to fail")
+	}
+
+	// Cancelled context returns immediately when waiting on semaphore.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Fill semaphore so acquireArgonSlot must block on ctx.Done().
+	for range cap(argonSem) {
+		argonSem <- struct{}{}
+	}
+	defer func() {
+		for range cap(argonSem) {
+			<-argonSem
+		}
+	}()
+	if _, err := HashPasswordContext(ctx, "pw"); err == nil {
+		t.Fatal("expected cancelled context error from HashPasswordContext")
+	}
+	if _, err := VerifyPasswordContext(ctx, "super-secret-pass", hash); err == nil {
+		t.Fatal("expected cancelled context error from VerifyPasswordContext")
+	}
+}
+
+func TestKeyRingEnvelopeEncryptionAndRotation(t *testing.T) {
+	k1 := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))
+	k2 := hex.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
+
+	// Single bare key gets default id "k1".
+	kr1, err := ParseKeyRing(k1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing single: %v", err)
+	}
+	if kr1.PrimaryID() != "k1" {
+		t.Fatalf("PrimaryID=%q, want k1", kr1.PrimaryID())
+	}
+	plain := []byte(`{"kty":"EC","d":"secret"}`)
+	sealed, err := kr1.Encrypt("kid1:ES256", plain)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if !IsEncrypted(sealed) || !strings.HasPrefix(sealed, "enc:v1:k1:") {
+		t.Fatalf("unexpected envelope format: %q", sealed)
+	}
+	if strings.Contains(sealed, "secret") {
+		t.Fatal("ciphertext leaked plaintext")
+	}
+	got, err := kr1.Decrypt("kid1:ES256", sealed, false)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("Decrypt got %q err=%v", got, err)
+	}
+
+	// Wrong AAD must fail authentication.
+	if _, err := kr1.Decrypt("kid2:ES256", sealed, false); err == nil {
+		t.Fatal("expected AAD mismatch to fail decryption")
+	}
+
+	// KEK rotation: new primary k2 + old k1 decrypts old rows and encrypts new rows with k2.
+	krRot, err := ParseKeyRing("k2:" + k2 + ",k1:" + k1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing rotation: %v", err)
+	}
+	if krRot.PrimaryID() != "k2" {
+		t.Fatalf("PrimaryID=%q, want k2", krRot.PrimaryID())
+	}
+	gotOld, err := krRot.Decrypt("kid1:ES256", sealed, false)
+	if err != nil || !bytes.Equal(gotOld, plain) {
+		t.Fatalf("Decrypt old with rotated ring: %v", err)
+	}
+	sealedNew, err := krRot.Encrypt("kid2:ES256", plain)
+	if err != nil || !strings.HasPrefix(sealedNew, "enc:v1:k2:") {
+		t.Fatalf("Encrypt new with rotated ring: %q %v", sealedNew, err)
+	}
+
+	// Plaintext fails closed unless allowPlaintext=true.
+	if _, err := kr1.Decrypt("kid1:ES256", string(plain), false); err == nil {
+		t.Fatal("expected plaintext row to fail when allowPlaintext=false")
+	}
+	if p, err := (*KeyRing)(nil).Decrypt("kid1:ES256", string(plain), true); err != nil || !bytes.Equal(p, plain) {
+		t.Fatalf("expected plaintext allowed in dev mode: %q %v", p, err)
+	}
+
+	// Invalid keys rejected.
+	for _, bad := range []string{"short", "k1:short", "bad id:" + k1, "k1:" + k1 + ",k1:" + k2, k1 + "," + k2} {
+		if _, err := ParseKeyRing(bad); err == nil {
+			t.Fatalf("expected ParseKeyRing(%q) to fail", bad)
+		}
 	}
 }
 

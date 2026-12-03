@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"regexp"
 	"sort"
@@ -27,6 +28,14 @@ var roleNameRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
 // ErrBadAppRole reports that `auth serve` connected with an unsuitable DB role.
 var ErrBadAppRole = errors.New("unsuitable database role for auth serve")
+
+// MigrateOptions controls migration safety behavior (B-1).
+type MigrateOptions struct {
+	// Strict fails when the database contains migrations newer than this binary.
+	// Default false: warn and exit 0 without clobbering newer role grants (rollback-safe).
+	Strict bool
+	Logger *slog.Logger
+}
 
 // LatestVersion returns the newest embedded migration version.
 func LatestVersion() string {
@@ -54,8 +63,14 @@ func migrationFiles() ([]string, error) {
 }
 
 // Migrate applies migrations as the schema owner and grants appRole exact
-// least-privilege runtime DML access (no DDL, no schema ownership).
+// least-privilege runtime DML access (no DDL, no schema ownership, no DELETE on
+// users or signing_keys).
 func Migrate(ctx context.Context, pool *pgxpool.Pool, appRole string) error {
+	return MigrateWithOptions(ctx, pool, appRole, MigrateOptions{})
+}
+
+// MigrateWithOptions applies migrations with explicit rollback/strict options.
+func MigrateWithOptions(ctx context.Context, pool *pgxpool.Pool, appRole string, opts MigrateOptions) error {
 	if appRole == "" {
 		appRole = DefaultAppRole
 	}
@@ -76,18 +91,27 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, appRole string) error {
 	if !roleExists {
 		return fmt.Errorf("role %q does not exist; the deployment creates the app role", appRole)
 	}
-	return migrateSchema(ctx, pool, Schema, appRole)
+	return migrateSchema(ctx, pool, Schema, appRole, opts)
 }
 
 // MigrateSchema applies migrations to schema without role grants; used by
 // schema-isolated tests.
 func MigrateSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error {
-	return migrateSchema(ctx, pool, schema, "")
+	return migrateSchema(ctx, pool, schema, "", MigrateOptions{})
 }
 
-func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole string) error {
+// MigrateSchemaWithOptions applies migrations to schema with explicit options.
+func MigrateSchemaWithOptions(ctx context.Context, pool *pgxpool.Pool, schema, appRole string, opts MigrateOptions) error {
+	return migrateSchema(ctx, pool, schema, appRole, opts)
+}
+
+func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole string, opts MigrateOptions) error {
 	if !schemaNameRe.MatchString(schema) {
 		return fmt.Errorf("invalid schema name %q", schema)
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 	quoted := pgx.Identifier{schema}.Sanitize()
 
@@ -131,8 +155,21 @@ func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole stri
 	if err != nil {
 		return err
 	}
-	if err := refuseUnknown(ctx, conn, migrations, versions); err != nil {
+	unknown, err := unknownAppliedVersions(ctx, conn, migrations, versions)
+	if err != nil {
 		return err
+	}
+	if len(unknown) > 0 {
+		if opts.Strict {
+			return fmt.Errorf("schema has migration(s) %v unknown to this build (latest known: %s)", unknown, LatestVersion())
+		}
+		// B-1 rollback safety: do not fail or clobber newer role grants when rolling back to an older binary.
+		logger.Warn("database schema is ahead of this binary; skipping migration and role re-grant for rollback safety",
+			"schema", schema,
+			"unknown_versions", strings.Join(unknown, ","),
+			"latest_known", LatestVersion(),
+		)
+		return nil
 	}
 
 	for _, name := range versions {
@@ -150,6 +187,13 @@ func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole stri
 		body, err := migrationFS.ReadFile(path.Join("migrations", name))
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+
+		if isNoTransactionMigration(string(body)) {
+			if err := applyNoTransaction(ctx, conn, quoted, migrations, version, string(body)); err != nil {
+				return err
+			}
+			continue
 		}
 
 		tx, err := conn.Begin(ctx)
@@ -185,13 +229,35 @@ func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole stri
 	return nil
 }
 
+func isNoTransactionMigration(sql string) bool {
+	trimmed := strings.TrimSpace(sql)
+	firstLine, _, _ := strings.Cut(trimmed, "\n")
+	return strings.EqualFold(strings.TrimSpace(firstLine), "-- no-transaction")
+}
+
+func applyNoTransaction(ctx context.Context, conn *pgxpool.Conn, quotedSchema, migrations, version, body string) error {
+	if _, err := conn.Exec(ctx, "SET search_path TO "+quotedSchema); err != nil {
+		return fmt.Errorf("set search_path for %s: %w", version, err)
+	}
+	if _, err := conn.Exec(ctx, body); err != nil {
+		return fmt.Errorf("apply non-transactional migration %s: %w", version, err)
+	}
+	if _, err := conn.Exec(ctx, `INSERT INTO `+migrations+` (version) VALUES ($1)`, version); err != nil {
+		return fmt.Errorf("record migration %s: %w", version, err)
+	}
+	return nil
+}
+
 func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole string) error {
 	role := pgx.Identifier{appRole}.Sanitize()
-	crudTables := []string{
+	// Runtime role NEVER receives DELETE on users or signing_keys.
+	noDeleteTables := []string{
 		"users",
+		"signing_keys",
+	}
+	crudTables := []string{
 		"user_identities",
 		"password_credentials",
-		"signing_keys",
 		"auth_sessions",
 		"auth_codes",
 		"refresh_token_families",
@@ -205,6 +271,9 @@ func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole
 		"REVOKE ALL ON ALL SEQUENCES IN SCHEMA " + quotedSchema + " FROM " + role,
 		"GRANT USAGE ON SCHEMA " + quotedSchema + " TO " + role,
 		"GRANT SELECT ON " + quotedSchema + ".schema_migrations TO " + role,
+	}
+	for _, tbl := range noDeleteTables {
+		grants = append(grants, "GRANT SELECT, INSERT, UPDATE ON "+quotedSchema+"."+tbl+" TO "+role)
 	}
 	for _, tbl := range crudTables {
 		grants = append(grants, "GRANT SELECT, INSERT, UPDATE, DELETE ON "+quotedSchema+"."+tbl+" TO "+role)
@@ -220,72 +289,95 @@ func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole
 }
 
 // CheckAppRole refuses to start `auth serve` if the connected role is a
-// superuser, owns schema `users`, can create objects in the schema, or lacks
-// required runtime DML privileges.
+// superuser, owns schema `users`, can create objects in the schema, can DELETE
+// from `users` or `signing_keys`, or lacks required runtime DML privileges.
 func CheckAppRole(ctx context.Context, pool *pgxpool.Pool) error {
+	return CheckAppRoleSchema(ctx, pool, Schema)
+}
+
+// CheckAppRoleSchema checks least-privilege role invariants for a specific schema.
+func CheckAppRoleSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	if !schemaNameRe.MatchString(schema) {
+		return fmt.Errorf("invalid schema name %q", schema)
+	}
+	quoted := pgx.Identifier{schema}.Sanitize()
+
 	var table *string
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users.users')::text`).Scan(&table); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass($1)::text`, schema+".users").Scan(&table); err != nil {
 		return err
 	}
 	if table == nil {
-		return errors.New("users.users does not exist; run auth migrate first")
+		return fmt.Errorf("%s.users does not exist; run auth migrate first", schema)
 	}
 	var applied bool
 	if err := pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM users.schema_migrations WHERE version = $1)`,
+		`SELECT EXISTS (SELECT 1 FROM `+quoted+`.schema_migrations WHERE version = $1)`,
 		LatestVersion(),
 	).Scan(&applied); err != nil {
-		return fmt.Errorf("%w: cannot read users.schema_migrations; run auth migrate with APP_ROLE set to this role: %v", ErrBadAppRole, err)
+		return fmt.Errorf("%w: cannot read %s.schema_migrations; run auth migrate with APP_ROLE set to this role: %v", ErrBadAppRole, schema, err)
 	}
 	if !applied {
 		return fmt.Errorf("migration %s is not applied; run auth migrate first", LatestVersion())
 	}
 
 	var me string
-	var isSuper, ownsSchema, canCreate, hasDML bool
+	var isSuper, ownsSchema, canCreate, canDeleteProtected, hasDML bool
 	if err := pool.QueryRow(ctx, `
 		SELECT current_user,
 			r.rolsuper,
 			pg_has_role(current_user, n.nspowner, 'MEMBER'),
-			has_schema_privilege('users', 'CREATE'),
-			(has_table_privilege('users.users', 'SELECT')
-				AND has_table_privilege('users.users', 'INSERT')
-				AND has_table_privilege('users.signing_keys', 'SELECT')
-				AND has_table_privilege('users.signing_keys', 'INSERT')
-				AND has_table_privilege('users.refresh_tokens', 'UPDATE')
-				AND has_table_privilege('users.auth_sessions', 'DELETE'))
+			has_schema_privilege($1, 'CREATE'),
+			(has_table_privilege($1 || '.users', 'DELETE')
+				OR has_table_privilege($1 || '.signing_keys', 'DELETE')),
+			(has_table_privilege($1 || '.users', 'SELECT')
+				AND has_table_privilege($1 || '.users', 'INSERT')
+				AND has_table_privilege($1 || '.users', 'UPDATE')
+				AND has_table_privilege($1 || '.signing_keys', 'SELECT')
+				AND has_table_privilege($1 || '.signing_keys', 'INSERT')
+				AND has_table_privilege($1 || '.signing_keys', 'UPDATE')
+				AND has_table_privilege($1 || '.password_credentials', 'SELECT')
+				AND has_table_privilege($1 || '.password_credentials', 'INSERT')
+				AND has_table_privilege($1 || '.password_credentials', 'UPDATE')
+				AND has_table_privilege($1 || '.password_credentials', 'DELETE')
+				AND has_table_privilege($1 || '.refresh_tokens', 'UPDATE')
+				AND has_table_privilege($1 || '.auth_sessions', 'DELETE')
+				AND has_table_privilege($1 || '.auth_invites', 'UPDATE'))
 		FROM pg_roles r
-		JOIN pg_namespace n ON n.nspname = 'users'
+		JOIN pg_namespace n ON n.nspname = $1
 		WHERE r.rolname = current_user
-	`).Scan(&me, &isSuper, &ownsSchema, &canCreate, &hasDML); err != nil {
+	`, schema).Scan(&me, &isSuper, &ownsSchema, &canCreate, &canDeleteProtected, &hasDML); err != nil {
 		return err
 	}
 	if isSuper || ownsSchema || canCreate {
-		return fmt.Errorf("%w: role %q holds elevated or DDL privileges on schema users; run serve as the least-privilege app role", ErrBadAppRole, me)
+		return fmt.Errorf("%w: role %q holds elevated or DDL privileges on schema %s; run serve as the least-privilege app role", ErrBadAppRole, me, schema)
+	}
+	if canDeleteProtected {
+		return fmt.Errorf("%w: role %q holds DELETE privilege on %s.users or %s.signing_keys; re-run auth migrate with APP_ROLE=%s", ErrBadAppRole, me, schema, schema, me)
 	}
 	if !hasDML {
-		return fmt.Errorf("%w: role %q lacks required users privileges; run auth migrate with APP_ROLE=%s", ErrBadAppRole, me, me)
+		return fmt.Errorf("%w: role %q lacks required %s privileges; run auth migrate with APP_ROLE=%s", ErrBadAppRole, me, schema, me)
 	}
 	return nil
 }
 
-func refuseUnknown(ctx context.Context, conn *pgxpool.Conn, migrations string, files []string) error {
+func unknownAppliedVersions(ctx context.Context, conn *pgxpool.Conn, migrations string, files []string) ([]string, error) {
 	known := make(map[string]bool, len(files))
 	for _, name := range files {
 		known[strings.TrimSuffix(name, ".sql")] = true
 	}
 	rows, err := conn.Query(ctx, `SELECT version FROM `+migrations+` ORDER BY version`)
 	if err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
 	applied, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
+	var unknown []string
 	for _, v := range applied {
 		if !known[v] {
-			return fmt.Errorf("schema has migration %q that this build doesn't know; drop the schema or use a fresh database", v)
+			unknown = append(unknown, v)
 		}
 	}
-	return nil
+	return unknown, nil
 }

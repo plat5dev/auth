@@ -1,4 +1,14 @@
-tmp
 .git
+.github
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jwk
+tmp/
 .DS_Store
 *.test
+*_test.go
+Dockerfile
+.dockerignore

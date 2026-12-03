@@ -1,0 +1,2 @@
+# Keep this directory so ./config:/config:ro mounts cleanly in docker-compose.prod.yml.
+# Place clients.json or theme.json here (do not commit secrets).

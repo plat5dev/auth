@@ -55,7 +55,7 @@ services:
       service.name: issuer
       service.namespace: auth
     ports:
-      - "5401:5000"
+      - "${PLAT5_BIND_HOST:-127.0.0.1}:5401:5000"
     environment:
       DATABASE_URL: postgres://auth_app:${AUTH_APP_PASSWORD:-auth_app}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
       INTERNAL_PORT: 5001

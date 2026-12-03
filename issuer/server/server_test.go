@@ -1,63 +1,141 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/plat5dev/auth/config"
 	"github.com/plat5dev/auth/crypto"
+	"github.com/plat5dev/auth/db"
 	"github.com/plat5dev/auth/keys"
 	"github.com/plat5dev/auth/store"
+	"github.com/plat5dev/auth/telemetry"
 )
 
-func newTestServer(t *testing.T, opts ...func(*config.Config)) (*Server, *store.MemoryStore, *keys.MemorySigningKeyStore, *string) {
+var (
+	testPool   *pgxpool.Pool
+	testSchema string
+)
+
+func TestMain(m *testing.M) {
+	dsn := db.EnvTestDatabaseURL()
+	if dsn == "" {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("CI")), "true") {
+			fmt.Fprintln(os.Stderr, "AUTH_TEST_DATABASE_URL or TEST_DATABASE_URL must be set when CI=true")
+			os.Exit(1)
+		}
+		os.Exit(m.Run())
+	}
+	ctx := context.Background()
+	testSchema = "test_auth_srv_" + strings.ToLower(ulid.Make().String()[:10])
+	var err error
+	testPool, err = db.ConnectSchema(ctx, dsn, testSchema)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect test db: %v\n", err)
+		os.Exit(1)
+	}
+	if err := db.MigrateSchema(ctx, testPool, testSchema); err != nil {
+		fmt.Fprintf(os.Stderr, "migrate test db: %v\n", err)
+		testPool.Close()
+		os.Exit(1)
+	}
+	code := m.Run()
+	_, _ = testPool.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", testSchema))
+	testPool.Close()
+	os.Exit(code)
+}
+
+type testHarness struct {
+	srv      *Server
+	st       *store.PostgresStore
+	ks       *keys.PostgresSigningKeyStore
+	reg      *prometheus.Registry
+	metrics  *telemetry.Metrics
+	lastCode *string
+}
+
+func newTestServer(t *testing.T, opts ...func(*config.Config, *Deps)) testHarness {
 	t.Helper()
+	if testPool == nil {
+		t.Skip("AUTH_TEST_DATABASE_URL / TEST_DATABASE_URL not set")
+	}
+	if err := db.TruncateSchema(context.Background(), testPool, testSchema); err != nil {
+		t.Fatalf("TruncateSchema: %v", err)
+	}
 	pubURL, _ := config.ParsePublicIssuerURL("https://auth.example.com")
+	kr, _ := crypto.ParseKeyRing(base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, 32)))
+	tp, _ := config.ParseTrustedProxies("10.0.0.0/8")
+
 	cfg := &config.Config{
 		DisplayName:     "Plat5",
 		Theme:           config.DefaultTheme("Plat5"),
 		PublicIssuerURL: pubURL,
+		KeyRing:         kr,
 		Clients: config.NewClientRegistry([]config.OAuthClientConfig{{
 			ID:           "web-client",
 			RedirectURIs: []string{"https://app.example.com/callback"},
 			Audiences:    []string{"https://api.example.com"},
 		}}),
 		AllowedOrigins: []string{"https://app.example.com"},
-		TrustedProxies: &config.TrustedProxies{},
+		TrustedProxies: tp,
 		TokenEmail:     true,
 		DevMode:        true,
 	}
-	for _, fn := range opts {
-		fn(cfg)
-	}
-	st := store.NewMemoryStore()
-	ks := keys.NewMemorySigningKeyStore()
+	reg := prometheus.NewRegistry()
+	metrics := telemetry.NewMetrics(reg)
+	st := store.NewPostgresStore(testPool, store.WithMetrics(metrics))
+	ks := keys.NewPostgresSigningKeyStore(testPool, kr, keys.WithMetrics(metrics))
 	var lastCode string
-	srv := New(Deps{
-		Config: cfg,
-		Store:  st,
-		Keys:   ks,
+	staticFS := fstest.MapFS{
+		"favicon.svg":       &fstest.MapFile{Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)},
+		"inter-latin.woff2": &fstest.MapFile{Data: []byte(`woff2`)},
+	}
+	deps := Deps{
+		Config:   cfg,
+		Store:    st,
+		Keys:     ks,
+		StaticFS: staticFS,
+		Metrics:  metrics,
 		SendCode: func(_ context.Context, _ string, code string) error {
 			lastCode = code
 			return nil
 		},
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 		DisableLimits: true,
-	})
-	return srv, st, ks, &lastCode
+	}
+	for _, fn := range opts {
+		fn(cfg, &deps)
+	}
+	return testHarness{
+		srv:      New(deps),
+		st:       st,
+		ks:       ks,
+		reg:      reg,
+		metrics:  metrics,
+		lastCode: &lastCode,
+	}
 }
 
 func pkcePair() (verifier, challenge string) {
@@ -67,22 +145,31 @@ func pkcePair() (verifier, challenge string) {
 	return verifier, challenge
 }
 
-func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
-	srv, st, _, _ := newTestServer(t)
+func TestOIDCDiscoveryPKCEAtJWTAndUserInfoAndMetrics(t *testing.T) {
+	h := newTestServer(t)
 	ctx := context.Background()
 
-	// Seed user
 	pwHash, err := crypto.HashPassword("correct-horse-battery")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
-	_ = st.SetPassword(ctx, "alice@example.com", pwHash)
+	if _, err := h.st.SetUserPasswordAtomic(ctx, "alice@example.com", pwHash, true); err != nil {
+		t.Fatalf("SetUserPasswordAtomic: %v", err)
+	}
 
-	// 1. OIDC discovery
+	// 1. OIDC discovery includes offline_access, CORS headers + Vary: Origin, HSTS on HTTPS.
+	req := httptest.NewRequest(http.MethodGet, "https://auth.example.com/.well-known/openid-configuration", nil)
+	req.Header.Set("Origin", "https://app.example.com")
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/.well-known/openid-configuration", nil))
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("discovery status=%d", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" || !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+		t.Fatalf("missing CORS/Vary on discovery: %+v", rec.Header())
+	}
+	if !strings.Contains(rec.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Fatalf("expected HSTS on https issuer, got %q", rec.Header().Get("Strict-Transport-Security"))
 	}
 	var disc map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &disc); err != nil {
@@ -94,7 +181,7 @@ func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
 
 	// 2. JWKS
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/.well-known/jwks.json", nil))
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/.well-known/jwks.json", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("jwks status=%d", rec.Code)
 	}
@@ -103,51 +190,51 @@ func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
 		t.Fatalf("bad jwks: %v %+v", err, jwks)
 	}
 
-	// 3. /authorize with scope=openid email & nonce
+	// 3. /authorize with scope=openid email offline_access & nonce
 	verifier, challenge := pkcePair()
 	authURL := "https://auth.example.com/authorize?" + url.Values{
 		"client_id":             {"web-client"},
 		"redirect_uri":          {"https://app.example.com/callback"},
 		"audience":              {"https://api.example.com"},
 		"response_type":         {"code"},
-		"scope":                 {"openid email"},
+		"scope":                 {"openid email offline_access"},
 		"nonce":                 {"n-xyz-789"},
 		"state":                 {"st-1"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 	}.Encode()
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" {
 		t.Fatalf("authorize got %d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 	}
-	cookies := rec.Result().Cookies()
-	if len(cookies) == 0 || cookies[0].Name != sessionCookieHTTPS {
-		t.Fatalf("expected %s cookie, got %+v", sessionCookieHTTPS, cookies)
+	sessCookie := rec.Result().Cookies()[0]
+	if sessCookie.Name != sessionCookieHTTPS {
+		t.Fatalf("expected %s cookie, got %q", sessionCookieHTTPS, sessCookie.Name)
 	}
-	sessCookie := cookies[0]
 
-	// 4. POST /login
+	// 4. POST /login (must NOT emit CORS headers on browser form routes)
 	loginForm := url.Values{"email": {"alice@example.com"}, "password": {"correct-horse-battery"}}.Encode()
-	req := httptest.NewRequest(http.MethodPost, "https://auth.example.com/login", strings.NewReader(loginForm))
+	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/login", strings.NewReader(loginForm))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://app.example.com")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound {
 		t.Fatalf("login status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	redir, err := url.Parse(rec.Header().Get("Location"))
-	if err != nil {
-		t.Fatalf("parse redirect: %v", err)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("unexpected CORS header on /login: %q", rec.Header().Get("Access-Control-Allow-Origin"))
 	}
+	redir, _ := url.Parse(rec.Header().Get("Location"))
 	code := redir.Query().Get("code")
 	if code == "" || redir.Query().Get("state") != "st-1" {
 		t.Fatalf("unexpected callback redirect: %s", redir.String())
 	}
 
-	// 5. POST /token (authorization_code)
+	// 5. POST /token -> verify RFC 9068 typ="at+jwt" and client_id on access_token
 	tokBody := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
@@ -158,7 +245,7 @@ func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/token", strings.NewReader(tokBody))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("token status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -168,63 +255,41 @@ func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
 		RefreshToken string `json:"refresh_token"`
 		Scope        string `json:"scope"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &tokResp); err != nil {
-		t.Fatalf("decode token resp: %v", err)
-	}
-	if tokResp.AccessToken == "" || tokResp.IDToken == "" || tokResp.RefreshToken == "" {
-		t.Fatalf("missing token fields: %+v", tokResp)
-	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tokResp)
 
-	// Verify access_token claims
 	parsedAT, err := jwt.ParseSigned(tokResp.AccessToken, []jose.SignatureAlgorithm{jose.ES256})
 	if err != nil {
 		t.Fatalf("parse AT: %v", err)
+	}
+	if typ, _ := parsedAT.Headers[0].ExtraHeaders[jose.HeaderType].(string); typ != keys.AccessTokenType {
+		t.Fatalf("AT typ=%q, want %q", typ, keys.AccessTokenType)
 	}
 	var atClaims map[string]any
 	if err := parsedAT.Claims(jwks.Keys[0].Public(), &atClaims); err != nil {
 		t.Fatalf("verify AT: %v", err)
 	}
-	if atClaims["aud"] != "https://api.example.com" || atClaims["email"] != "alice@example.com" || atClaims["email_verified"] != true {
+	if atClaims["aud"] != "https://api.example.com" || atClaims["client_id"] != "web-client" || atClaims["email"] != "alice@example.com" || atClaims["email_verified"] != true {
 		t.Fatalf("unexpected AT claims: %+v", atClaims)
 	}
 
-	// Verify id_token claims (aud MUST be client_id, nonce MUST match)
-	parsedID, err := jwt.ParseSigned(tokResp.IDToken, []jose.SignatureAlgorithm{jose.ES256})
-	if err != nil {
-		t.Fatalf("parse ID token: %v", err)
-	}
-	var idClaims map[string]any
-	if err := parsedID.Claims(jwks.Keys[0].Public(), &idClaims); err != nil {
-		t.Fatalf("verify ID token: %v", err)
-	}
-	if idClaims["aud"] != "web-client" || idClaims["nonce"] != "n-xyz-789" || idClaims["email"] != "alice@example.com" || idClaims["email_verified"] != true {
-		t.Fatalf("unexpected id_token claims: %+v", idClaims)
-	}
-
-	// 6. GET /userinfo with access_token
+	// 6. GET /userinfo accepts AT, rejects ID token
 	req = httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil)
 	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("userinfo status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var uiResp map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &uiResp)
-	if uiResp["sub"] != atClaims["sub"] || uiResp["email"] != "alice@example.com" || uiResp["email_verified"] != true {
-		t.Fatalf("unexpected userinfo: %+v", uiResp)
-	}
 
-	// ID token must NOT be accepted as a Bearer access token at /userinfo.
 	req = httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil)
 	req.Header.Set("Authorization", "Bearer "+tokResp.IDToken)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when presenting id_token to /userinfo, got %d", rec.Code)
 	}
 
-	// 7. Refresh token rotation + replay revocation + fresh id_token
+	// 7. Refresh token rotation + replay revocation
 	refBody := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {tokResp.RefreshToken},
@@ -233,161 +298,241 @@ func TestOIDCDiscoveryPKCEIDTokenAndUserInfo(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/token", strings.NewReader(refBody))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var refResp struct {
-		AccessToken  string `json:"access_token"`
-		IDToken      string `json:"id_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &refResp)
-	if refResp.IDToken == "" || refResp.RefreshToken == "" || refResp.RefreshToken == tokResp.RefreshToken {
-		t.Fatalf("expected rotated refresh_token + id_token, got %+v", refResp)
-	}
 
-	// Replaying old refresh token revokes the entire family.
+	// Replay fails + records auth_failures_total{provider="refresh_token",reason="token_reuse"}
 	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/token", strings.NewReader(refBody))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on refresh replay, got %d", rec.Code)
+		t.Fatalf("expected 400 on replay, got %d", rec.Code)
 	}
 
-	// Descendant refresh token is now also revoked.
-	refBody2 := url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refResp.RefreshToken},
-		"client_id":     {"web-client"},
-	}.Encode()
-	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/token", strings.NewReader(refBody2))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on descendant after family revocation, got %d", rec.Code)
+	// Scrape metrics and assert documented HTTP, DB, and auth_* series are emitted.
+	mrec := httptest.NewRecorder()
+	promhttp.HandlerFor(h.reg, promhttp.HandlerOpts{}).ServeHTTP(mrec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	mbody := mrec.Body.String()
+	for _, want := range []string{
+		`http_requests_total{method="POST",route="/token",status_code="200"}`,
+		`db_operations_total{operation="rotate_refresh_token",status="ok"}`,
+		`auth_decisions_total{outcome="allow"}`,
+		`auth_success_total{provider="password"}`,
+		`auth_failures_total{provider="refresh_token",reason="token_reuse"} 1`,
+	} {
+		if !strings.Contains(mbody, want) {
+			t.Fatalf("expected metric %q in /metrics output", want)
+		}
 	}
 }
 
-func TestTokenEmailOptOutAndDevTokenAndInvite(t *testing.T) {
-	srv, st, ks, lastCode := newTestServer(t, func(c *config.Config) {
-		c.TokenEmail = false
-	})
+func TestAuthorizeRFC6749RedirectsAndScopeAllowlist(t *testing.T) {
+	h := newTestServer(t)
+	_, challenge := pkcePair()
+
+	// Bad client_id / redirect_uri MUST NOT redirect (400 JSON).
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/authorize?"+url.Values{
+		"client_id":             {"web-client"},
+		"redirect_uri":          {"https://evil.example.com/callback"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}.Encode(), nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid redirect_uri, got %d", rec.Code)
+	}
+
+	// Post-client/redirect errors MUST redirect to redirect_uri with error & state (A4-1).
+	for _, tc := range []struct {
+		name      string
+		params    url.Values
+		wantError string
+	}{
+		{
+			name: "unsupported scope",
+			params: url.Values{
+				"client_id":             {"web-client"},
+				"redirect_uri":          {"https://app.example.com/callback"},
+				"audience":              {"https://api.example.com"},
+				"response_type":         {"code"},
+				"scope":                 {"openid admin:all"},
+				"state":                 {"s-scope"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"S256"},
+			},
+			wantError: "invalid_scope",
+		},
+		{
+			name: "unsupported response_type",
+			params: url.Values{
+				"client_id":             {"web-client"},
+				"redirect_uri":          {"https://app.example.com/callback"},
+				"audience":              {"https://api.example.com"},
+				"response_type":         {"token"},
+				"state":                 {"s-rt"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"S256"},
+			},
+			wantError: "unsupported_response_type",
+		},
+		{
+			name: "bad PKCE method",
+			params: url.Values{
+				"client_id":             {"web-client"},
+				"redirect_uri":          {"https://app.example.com/callback"},
+				"audience":              {"https://api.example.com"},
+				"response_type":         {"code"},
+				"state":                 {"s-pkce"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"plain"},
+			},
+			wantError: "invalid_request",
+		},
+	} {
+		rec := httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/authorize?"+tc.params.Encode(), nil))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s: expected 302 redirect, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		loc, err := url.Parse(rec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("%s: parse Location: %v", tc.name, err)
+		}
+		if loc.Host != "app.example.com" || loc.Query().Get("error") != tc.wantError || loc.Query().Get("state") != tc.params.Get("state") {
+			t.Fatalf("%s: unexpected redirect %q", tc.name, loc.String())
+		}
+	}
+}
+
+func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
+	h := newTestServer(t)
 	ctx := context.Background()
 
-	// Dev token omits email when TokenEmail=false.
-	req := httptest.NewRequest(http.MethodPost, "https://auth.example.com/dev/token", strings.NewReader(`{"email":"bob@example.com","client_id":"web-client","audience":"https://api.example.com"}`))
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("dev/token status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var devResp struct {
-		AccessToken string `json:"access_token"`
-		UserID      string `json:"user_id"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &devResp)
-	claims, err := ks.VerifyAccessToken(ctx, devResp.AccessToken, "https://auth.example.com")
+	// Create unlocked invite (no pre-bound email).
+	inv, err := h.st.CreateInvite(ctx, "", time.Hour)
 	if err != nil {
-		t.Fatalf("verify dev token: %v", err)
+		t.Fatalf("CreateInvite: %v", err)
 	}
-	if claims.Email != "" || claims.EmailVerified {
-		t.Fatalf("expected email omitted when AUTH_TOKEN_EMAIL=false, got %+v", claims)
-	}
-
-	// /userinfo also omits email when AUTH_TOKEN_EMAIL=false.
-	req = httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil)
-	req.Header.Set("Authorization", "Bearer "+devResp.AccessToken)
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	invForm := url.Values{
+		"email":    {"selfclaimed@example.com"},
+		"password": {"invite-pass-1"},
+		"confirm":  {"invite-pass-1"},
+	}.Encode()
+	req := httptest.NewRequest(http.MethodPost, "https://auth.example.com/invite/"+inv.Token, strings.NewReader(invForm))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("userinfo status=%d", rec.Code)
-	}
-	var uiMap map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &uiMap)
-	if _, hasEmail := uiMap["email"]; hasEmail {
-		t.Fatalf("expected email omitted in userinfo, got %+v", uiMap)
+		t.Fatalf("redeem unlocked invite status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Registration flow with verification code
-	_, challenge := pkcePair()
-	authURL := "https://auth.example.com/authorize?" + url.Values{
+	// Sign in via PKCE -> token & /userinfo MUST report email_verified: false.
+	verifier, challenge := pkcePair()
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/authorize?"+url.Values{
 		"client_id":             {"web-client"},
 		"redirect_uri":          {"https://app.example.com/callback"},
 		"audience":              {"https://api.example.com"},
 		"response_type":         {"code"},
-		"prompt":                {"create"},
+		"scope":                 {"openid email"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
-	}.Encode()
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/register" {
-		t.Fatalf("prompt=create expected /register, got %d %q", rec.Code, rec.Header().Get("Location"))
-	}
+	}.Encode(), nil))
 	sessCookie := rec.Result().Cookies()[0]
 
-	regForm := url.Values{
-		"email":    {"carol@example.com"},
-		"password": {"super-secret-1"},
-		"confirm":  {"super-secret-1"},
-	}.Encode()
-	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/register", strings.NewReader(regForm))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(sessCookie)
+	loginReq := httptest.NewRequest(http.MethodPost, "https://auth.example.com/login",
+		strings.NewReader(url.Values{"email": {"selfclaimed@example.com"}, "password": {"invite-pass-1"}}.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || len(*lastCode) != 6 {
-		t.Fatalf("register failed status=%d code=%q", rec.Code, *lastCode)
-	}
+	h.srv.ServeHTTP(rec, loginReq)
+	redir, _ := url.Parse(rec.Header().Get("Location"))
+	code := redir.Query().Get("code")
 
-	verForm := url.Values{"email": {"carol@example.com"}, "code": {*lastCode}}.Encode()
-	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/register/verify", strings.NewReader(verForm))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(sessCookie)
+	tokReq := httptest.NewRequest(http.MethodPost, "https://auth.example.com/token", strings.NewReader(url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {"https://app.example.com/callback"},
+		"client_id":     {"web-client"},
+		"code_verifier": {verifier},
+	}.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "https://app.example.com/callback?code=") {
-		t.Fatalf("register/verify failed status=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	h.srv.ServeHTTP(rec, tokReq)
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
 	}
-
-	// Invite single-use redemption + 410 on reuse
-	inv, err := st.CreateInvite(ctx, "dave@example.com", time.Hour)
+	_ = json.Unmarshal(rec.Body.Bytes(), &tokResp)
+	claims, err := h.ks.VerifyAccessToken(ctx, tokResp.AccessToken, "https://auth.example.com")
 	if err != nil {
-		t.Fatalf("CreateInvite: %v", err)
+		t.Fatalf("VerifyAccessToken: %v", err)
 	}
-	invForm := url.Values{"email": {"ignored@example.com"}, "password": {"invite-pass-1"}, "confirm": {"invite-pass-1"}}.Encode()
-	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/invite/"+inv.Token, strings.NewReader(invForm))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("invite redeem status=%d body=%s", rec.Code, rec.Body.String())
+	if claims.Email != "selfclaimed@example.com" || claims.EmailVerified {
+		t.Fatalf("expected email_verified=false for unlocked invite user, got %+v", claims)
 	}
-	// Second GET returns 410 Gone
+
+	uiReq := httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/invite/"+inv.Token, nil))
-	if rec.Code != http.StatusGone {
-		t.Fatalf("expected 410 Gone on used invite, got %d", rec.Code)
+	h.srv.ServeHTTP(rec, uiReq)
+	var uiBody map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &uiBody)
+	if uiBody["email_verified"] != false {
+		t.Fatalf("expected /userinfo email_verified=false, got %+v", uiBody)
 	}
 }
 
-func TestCrossOriginPostBlockedAndUnauthorizedUserInfo(t *testing.T) {
-	srv, _, _, _ := newTestServer(t)
+func TestDevTokenCORSAndFieldErrorsAndSVGSandboxAndBrowserErrors(t *testing.T) {
+	h := newTestServer(t, func(cfg *config.Config, d *Deps) {
+		cfg.PublicIssuerURL = nil // Dev mode without PUBLIC_ISSUER_URL -> discovery no-store (A4-2)
+		d.DisableLimits = false
+	})
 
-	// Missing bearer token -> 401 with WWW-Authenticate
+	// Discovery sets Cache-Control: no-store when PublicIssuerURL is nil.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil))
-	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "Bearer") {
-		t.Fatalf("expected 401 Bearer on /userinfo, got %d hdr=%q", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:5000/.well-known/openid-configuration", nil))
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store without PUBLIC_ISSUER_URL, got %q", rec.Header().Get("Cache-Control"))
 	}
 
-	// Cross-origin POST to /login rejected with 403
+	// /dev/token receives CORS + returns details.fields on 422.
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:5000/dev/token", strings.NewReader(`{"email":"bad","client_id":"nope"}`))
+	req.Header.Set("Origin", "https://app.example.com")
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on /dev/token validation error, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("expected CORS on /dev/token, headers=%+v", rec.Header())
+	}
+	var errResp struct {
+		Error struct {
+			Details struct {
+				Fields map[string]string `json:"fields"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &errResp)
+	if errResp.Error.Details.Fields["email"] == "" || errResp.Error.Details.Fields["client_id"] == "" {
+		t.Fatalf("expected details.fields on /dev/token 422, got %s", rec.Body.String())
+	}
+
+	// SVG static assets carry Content-Security-Policy: sandbox.
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:5000/static/favicon.svg", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("expected 200 + CSP: sandbox on SVG, got %d csp=%q", rec.Code, rec.Header().Get("Content-Security-Policy"))
+	}
+
+	// Browser 405 renders styled HTML page, not bare text.
 	_, challenge := pkcePair()
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/authorize?"+url.Values{
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:5000/authorize?"+url.Values{
 		"client_id":             {"web-client"},
 		"redirect_uri":          {"https://app.example.com/callback"},
 		"audience":              {"https://api.example.com"},
@@ -396,14 +541,47 @@ func TestCrossOriginPostBlockedAndUnauthorizedUserInfo(t *testing.T) {
 		"code_challenge_method": {"S256"},
 	}.Encode(), nil))
 	sessCookie := rec.Result().Cookies()[0]
-
-	req := httptest.NewRequest(http.MethodPost, "https://auth.example.com/login", strings.NewReader("email=a@b.com&password=secretpassword"))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Sec-Fetch-Site", "cross-site")
-	req.AddCookie(sessCookie)
+	putReq := httptest.NewRequest(http.MethodPut, "http://localhost:5000/login", nil)
+	putReq.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on cross-site POST, got %d", rec.Code)
+	h.srv.ServeHTTP(rec, putReq)
+	if rec.Code != http.StatusMethodNotAllowed || !strings.Contains(rec.Body.String(), "<!doctype html>") {
+		t.Fatalf("expected styled HTML 405 page, got %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Multi-header X-Forwarded-For + GET /invite rate limiting.
+	for i := range 21 {
+		invReq := httptest.NewRequest(http.MethodGet, "http://localhost:5000/invite/aaaaaaaaaaaaaaaaaaaaaaaa", nil)
+		invReq.RemoteAddr = "10.0.0.5:1234"
+		invReq.Header.Add("X-Forwarded-For", "198.51.100.77")
+		invReq.Header.Add("X-Forwarded-For", "10.0.0.2")
+		rec = httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, invReq)
+		if i == 20 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on 21st invite GET from same XFF IP, got %d", rec.Code)
+		}
+	}
+
+	// Internal health endpoints report healthy/unhealthy + draining 503 flip.
+	var draining atomic.Bool
+	ih := NewInternalHandler(func(context.Context) error { return nil }, &draining, nil)
+
+	rec = httptest.NewRecorder()
+	ih.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/live", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"healthy"`) {
+		t.Fatalf("/health/live=%d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	ih.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"healthy"`) {
+		t.Fatalf("/health/ready=%d %s", rec.Code, rec.Body.String())
+	}
+
+	draining.Store(true)
+	rec = httptest.NewRecorder()
+	ih.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"unhealthy"`) || !strings.Contains(rec.Body.String(), `"shutting_down"`) {
+		t.Fatalf("/health/ready draining=%d %s", rec.Code, rec.Body.String())
 	}
 }

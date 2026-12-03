@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -30,10 +32,41 @@ const (
 var (
 	pkceChallengeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 	pkceVerifierRe  = regexp.MustCompile(`^[A-Za-z0-9\-._~]{43,128}$`)
+
+	// argonSem bounds concurrent Argon2id derivations (64 MiB each) to prevent
+	// OOM under bursty sign-in/registration traffic (A4-3).
+	argonSem = make(chan struct{}, max(2, runtime.NumCPU()))
 )
+
+func acquireArgonSlot(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case argonSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseArgonSlot() {
+	<-argonSem
+}
 
 // HashPassword hashes a password with Argon2id in standard PHC string format.
 func HashPassword(password string) (string, error) {
+	return HashPasswordContext(context.Background(), password)
+}
+
+// HashPasswordContext hashes a password with Argon2id while bounding concurrency
+// and respecting context cancellation while waiting for a slot.
+func HashPasswordContext(ctx context.Context, password string) (string, error) {
+	if err := acquireArgonSlot(ctx); err != nil {
+		return "", fmt.Errorf("hash password: %w", err)
+	}
+	defer releaseArgonSlot()
+
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
@@ -52,29 +85,45 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword verifies a plaintext password against a PHC-formatted Argon2id hash.
 func VerifyPassword(password, encoded string) bool {
+	ok, _ := VerifyPasswordContext(context.Background(), password, encoded)
+	return ok
+}
+
+// VerifyPasswordContext verifies a plaintext password against a PHC-formatted
+// Argon2id hash, bounding concurrency and returning ctx.Err() if cancelled while queued.
+func VerifyPasswordContext(ctx context.Context, password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
-		return false
+		return false, nil
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false
+		return false, nil
 	}
 	var memory, timeCost uint32
 	var threads uint8
 	if err := parseArgonParams(parts[3], &memory, &timeCost, &threads); err != nil {
-		return false
+		return false, nil
+	}
+	// Cap stored parameters against abusive memory/time values if corrupted.
+	if memory > 256*1024 || timeCost > 16 || threads > 8 {
+		return false, nil
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil || len(salt) == 0 {
-		return false
+		return false, nil
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(expected) == 0 {
-		return false
+		return false, nil
 	}
+	if err := acquireArgonSlot(ctx); err != nil {
+		return false, err
+	}
+	defer releaseArgonSlot()
+
 	actual := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(expected)))
-	return subtle.ConstantTimeCompare(actual, expected) == 1
+	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
 }
 
 func parseArgonParams(raw string, memory, timeCost *uint32, threads *uint8) error {

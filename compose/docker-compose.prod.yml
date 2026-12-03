@@ -1,5 +1,5 @@
 # Production stack — pulls ghcr.io/plat5dev/auth:${AUTH_VERSION}.
-# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.6.0).
+# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.7.0).
 # Build locally: add -f docker-compose.prod.build.yml and --build.
 name: auth
 
@@ -9,10 +9,13 @@ volumes:
 networks:
   auth:
     driver: bridge
+  auth_internal:
+    driver: bridge
+    internal: true
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.5-alpine
     labels:
       service.name: postgres
       service.namespace: auth
@@ -26,7 +29,13 @@ services:
       - pg_data:/var/lib/postgresql/data
       - ./postgres-init.sh:/docker-entrypoint-initdb.d/01-auth-roles.sh:ro
     networks:
-      - auth
+      - auth_internal
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
@@ -39,10 +48,10 @@ services:
     image: ghcr.io/plat5dev/auth:${AUTH_VERSION:?set AUTH_VERSION}
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgres://auth_owner:${AUTH_OWNER_PASSWORD:?AUTH_OWNER_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
+      DATABASE_URL: ${AUTH_OWNER_DATABASE_URL:-postgres://auth_owner:${AUTH_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable}
       APP_ROLE: auth_app
     networks:
-      - auth
+      - auth_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,8 +66,13 @@ services:
       # Loopback by default; terminate TLS in a reverse proxy on the host.
       - "${AUTH_BIND_ADDR:-127.0.0.1}:5000:5000"
     environment:
-      DATABASE_URL: postgres://auth_app:${AUTH_APP_PASSWORD:?AUTH_APP_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable
+      DATABASE_URL: ${AUTH_DATABASE_URL:-postgres://auth_app:${AUTH_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable}
       INTERNAL_PORT: 5001
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Envelope-encryption KEK for signing_keys.private_jwk (required in production; 32-byte base64 or hex).
+      AUTH_KEY_ENCRYPTION_KEY: ${AUTH_KEY_ENCRYPTION_KEY:?AUTH_KEY_ENCRYPTION_KEY is required}
+      AUTH_KEY_ENCRYPTION_KEY_ID: ${AUTH_KEY_ENCRYPTION_KEY_ID:-}
+      AUTH_KEY_ENCRYPTION_PREVIOUS_KEYS: ${AUTH_KEY_ENCRYPTION_PREVIOUS_KEYS:-}
       # BYO SMTP — required only for self-service registration / password reset.
       # Leave empty when running AUTH_DISABLE_SIGNUP=true (CLI + invite links).
       SMTP_HOST: ${SMTP_HOST:-}
@@ -83,21 +97,31 @@ services:
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=auth,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
       OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-}
       OTEL_METRICS_EXPORTER: ${OTEL_METRICS_EXPORTER:-}
       OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-}
       OTEL_TRACES_SAMPLER_RATIO: ${OTEL_TRACES_SAMPLER_RATIO:-}
+    volumes:
+      - ${AUTH_CONFIG_DIR:-./config}:/config:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
       - auth
+      - auth_internal
     depends_on:
       postgres:
         condition: service_healthy
       auth-migrate:
         condition: service_completed_successfully
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:5001/health/ready"]
+      test: ["CMD", "/usr/local/bin/auth", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

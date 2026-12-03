@@ -1,9 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -12,6 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/plat5dev/auth/crypto"
+	"github.com/plat5dev/auth/telemetry"
+)
+
+const (
+	maxConfigFileBytes = 1024 * 1024 // 1 MiB cap for AUTH_THEME_FILE and AUTH_CLIENTS_FILE
+	maxTTLDuration     = 3650 * 24 * time.Hour
 )
 
 // Config holds validated runtime configuration for `auth serve`.
@@ -19,9 +30,11 @@ type Config struct {
 	DatabaseURL       string
 	Port              int
 	InternalPort      int
+	LogLevel          slog.Level
 	DisplayName       string
 	Theme             Theme
 	PublicIssuerURL   *url.URL
+	KeyRing           *crypto.KeyRing
 	Clients           *ClientRegistry
 	AllowedOrigins    []string
 	TrustedProxies    *TrustedProxies
@@ -71,12 +84,19 @@ func (c *ColorScheme) UnmarshalJSON(data []byte) error {
 		Light string `json:"light"`
 		Dark  string `json:"dark"`
 	}
-	if err := json.Unmarshal(data, &obj); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&obj); err != nil {
 		return err
 	}
 	c.Light = obj.Light
 	c.Dark = obj.Dark
 	return nil
+}
+
+// ThemeFont configures the hosted auth UI font family.
+type ThemeFont struct {
+	Family string `json:"family"`
 }
 
 // Theme controls branding for the hosted sign-in/register/reset/invite HTML pages.
@@ -86,11 +106,9 @@ type Theme struct {
 	Logo       *ColorScheme `json:"logo"`
 	Background *ColorScheme `json:"background"`
 	Primary    *ColorScheme `json:"primary"`
-	Font       *struct {
-		Family string `json:"family"`
-	} `json:"font"`
-	Radius string `json:"radius"`
-	CSS    string `json:"css"`
+	Font       *ThemeFont   `json:"font"`
+	Radius     string       `json:"radius"`
+	CSS        string       `json:"css"`
 }
 
 const interFontFace = `@font-face {
@@ -118,14 +136,53 @@ func DefaultTheme(displayName string) Theme {
 			Light: "#2b33f5",
 			Dark:  "#4a52ff",
 		},
-		Font: &struct {
-			Family string `json:"family"`
-		}{
+		Font: &ThemeFont{
 			Family: `"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif`,
 		},
 		Radius: "sm",
 		CSS:    interFontFace + "\n:root { color-scheme: light dark; }",
 	}
+}
+
+func readBoundedFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > maxConfigFileBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxConfigFileBytes)
+	}
+	limited := io.LimitReader(f, maxConfigFileBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxConfigFileBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxConfigFileBytes)
+	}
+	return raw, nil
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func hasStyleBreakout(s string) bool {
+	return strings.Contains(strings.ToLower(s), "</style")
+}
+
+func hasUnsafeStyleToken(s string) bool {
+	return strings.ContainsAny(s, "<>;{}\r\n")
 }
 
 // LoadTheme reads AUTH_THEME_FILE if set, or returns DefaultTheme.
@@ -135,19 +192,33 @@ func LoadTheme(displayName, themeFile string, readFile func(string) ([]byte, err
 		return DefaultTheme(displayName), nil
 	}
 	if readFile == nil {
-		readFile = os.ReadFile
+		readFile = readBoundedFile
 	}
 	raw, err := readFile(path)
 	if err != nil {
 		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: cannot read %s: %w", path, err)
+	}
+	if len(raw) > maxConfigFileBytes {
+		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: file exceeds %d bytes (%s)", maxConfigFileBytes, path)
 	}
 	var rawObj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawObj); err != nil || rawObj == nil {
 		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: must be a JSON object (%s)", path)
 	}
 	var theme Theme
-	if err := json.Unmarshal(raw, &theme); err != nil {
+	if err := decodeStrictJSON(raw, &theme); err != nil {
 		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: invalid theme JSON (%s): %w", path, err)
+	}
+	if hasStyleBreakout(theme.CSS) {
+		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: css must not contain </style> (%s)", path)
+	}
+	for _, cs := range []*ColorScheme{theme.Background, theme.Primary} {
+		if cs != nil && (hasUnsafeStyleToken(cs.Light) || hasUnsafeStyleToken(cs.Dark)) {
+			return Theme{}, fmt.Errorf("AUTH_THEME_FILE: color values must not contain CSS/HTML control characters (%s)", path)
+		}
+	}
+	if theme.Font != nil && hasUnsafeStyleToken(theme.Font.Family) {
+		return Theme{}, fmt.Errorf("AUTH_THEME_FILE: font.family must not contain CSS/HTML control characters (%s)", path)
 	}
 	if strings.TrimSpace(theme.Title) == "" {
 		theme.Title = displayName
@@ -287,18 +358,21 @@ func LoadClientsConfig(getenv func(string) string, readFile func(string) ([]byte
 			return nil, fmt.Errorf("AUTH_CLIENTS_FILE cannot be combined with %s; remove the flat env vars or unset AUTH_CLIENTS_FILE", strings.Join(conflicts, ", "))
 		}
 		if readFile == nil {
-			readFile = os.ReadFile
+			readFile = readBoundedFile
 		}
 		raw, err := readFile(clientsFile)
 		if err != nil {
 			return nil, fmt.Errorf("AUTH_CLIENTS_FILE: cannot read %s: %w", clientsFile, err)
+		}
+		if len(raw) > maxConfigFileBytes {
+			return nil, fmt.Errorf("AUTH_CLIENTS_FILE: file exceeds %d bytes (%s)", maxConfigFileBytes, clientsFile)
 		}
 		var entries []struct {
 			ID           *string  `json:"id"`
 			RedirectURIs []string `json:"redirect_uris"`
 			Audiences    []string `json:"audiences"`
 		}
-		if err := json.Unmarshal(raw, &entries); err != nil {
+		if err := decodeStrictJSON(raw, &entries); err != nil {
 			return nil, fmt.Errorf("AUTH_CLIENTS_FILE: invalid JSON (%s): %w", clientsFile, err)
 		}
 		if len(entries) == 0 {
@@ -439,7 +513,6 @@ func ParseTrustedProxies(raw string) (*TrustedProxies, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid TRUSTED_PROXIES entry %q: %w", entry, err)
 			}
-			// Canonicalize IPv4-mapped IPv6 CIDRs only when single-host or leave as parsed.
 			addr := p.Addr()
 			if addr.Is4In6() {
 				unmapped := addr.Unmap()
@@ -460,6 +533,22 @@ func ParseTrustedProxies(raw string) (*TrustedProxies, error) {
 		}
 	}
 	return &TrustedProxies{prefixes: prefixes}, nil
+}
+
+// TrustsAddr reports whether a remote address (host or host:port) is in TRUSTED_PROXIES.
+func (tp *TrustedProxies) TrustsAddr(remoteAddr string) bool {
+	peer := strings.TrimSpace(remoteAddr)
+	if peer == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	addr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return false
+	}
+	return tp.trusts(addr)
 }
 
 func (tp *TrustedProxies) trusts(addr netip.Addr) bool {
@@ -523,7 +612,6 @@ func ParseStrictBool(name, raw string) (bool, error) {
 }
 
 // ParseDefaultTrueBool parses unset/""/"true" -> true, "false" -> false, anything else -> error.
-// Used for AUTH_TOKEN_EMAIL (Contract 8: verified email is emitted by default, opt-out via "false").
 func ParseDefaultTrueBool(name, raw string) (bool, error) {
 	v := strings.TrimSpace(raw)
 	switch v {
@@ -553,8 +641,11 @@ func ParseDevUsers(raw string) ([]DevUser, error) {
 		if !ok || !strings.Contains(email, "@") || pass == "" {
 			return nil, fmt.Errorf("AUTH_DEV_USERS: expected email:password, got %q", email)
 		}
-		if len(pass) < 8 {
-			return nil, fmt.Errorf("AUTH_DEV_USERS: password for %s must be at least 8 characters", email)
+		if len(pass) < crypto.MinPasswordLength {
+			return nil, fmt.Errorf("AUTH_DEV_USERS: password for %s must be at least %d characters", email, crypto.MinPasswordLength)
+		}
+		if len(pass) > crypto.MaxPasswordLength {
+			return nil, fmt.Errorf("AUTH_DEV_USERS: password for %s must be at most %d characters", email, crypto.MaxPasswordLength)
 		}
 		out = append(out, DevUser{Email: email, Password: pass})
 	}
@@ -574,7 +665,7 @@ func ParsePort(name, raw string, fallback int) (int, error) {
 	return p, nil
 }
 
-// ParseTTL parses compact durations like "30m", "24h", "7d" (default 7d).
+// ParseTTL parses compact durations like "30m", "24h", "7d" (default 7d, max 3650d).
 var ttlRe = regexp.MustCompile(`^(\d+)([mhd])$`)
 
 func ParseTTL(raw string) (time.Duration, error) {
@@ -586,18 +677,24 @@ func ParseTTL(raw string) (time.Duration, error) {
 	if m == nil {
 		return 0, fmt.Errorf("invalid TTL %q: expected <number><m|h|d>, e.g. 24h or 7d", raw)
 	}
-	n, err := strconv.Atoi(m[1])
+	n, err := strconv.ParseInt(m[1], 10, 64)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid TTL %q: must be positive", raw)
 	}
+	var unit time.Duration
 	switch m[2] {
 	case "m":
-		return time.Duration(n) * time.Minute, nil
+		unit = time.Minute
 	case "h":
-		return time.Duration(n) * time.Hour, nil
+		unit = time.Hour
 	default:
-		return time.Duration(n) * 24 * time.Hour, nil
+		unit = 24 * time.Hour
 	}
+	maxUnits := int64(maxTTLDuration / unit)
+	if n > maxUnits {
+		return 0, fmt.Errorf("invalid TTL %q: exceeds maximum of 3650d", raw)
+	}
+	return time.Duration(n) * unit, nil
 }
 
 // Load parses and validates the complete server configuration from getenv.
@@ -614,6 +711,13 @@ func Load(getenv func(string) string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if port == internalPort {
+		return nil, fmt.Errorf("INTERNAL_PORT (%d) must differ from PORT (%d)", internalPort, port)
+	}
+	logLevel, err := telemetry.ParseLogLevel(getenv("LOG_LEVEL"))
+	if err != nil {
+		return nil, err
+	}
 	displayName := strings.TrimSpace(getenv("AUTH_DISPLAY_NAME"))
 	if displayName == "" {
 		displayName = "Plat5"
@@ -623,6 +727,10 @@ func Load(getenv func(string) string) (*Config, error) {
 		return nil, err
 	}
 	publicIssuer, err := ParsePublicIssuerURL(getenv("PUBLIC_ISSUER_URL"))
+	if err != nil {
+		return nil, err
+	}
+	keyRing, err := crypto.ParseKeyRing(getenv("AUTH_KEY_ENCRYPTION_KEY"))
 	if err != nil {
 		return nil, err
 	}
@@ -649,6 +757,12 @@ func Load(getenv func(string) string) (*Config, error) {
 	devMode, err := ParseStrictBool("AUTH_DEV_MODE", getenv("AUTH_DEV_MODE"))
 	if err != nil {
 		return nil, err
+	}
+	if !devMode && publicIssuer == nil {
+		return nil, errors.New("PUBLIC_ISSUER_URL must be set unless AUTH_DEV_MODE=true")
+	}
+	if !devMode && keyRing == nil {
+		return nil, errors.New("AUTH_KEY_ENCRYPTION_KEY must be set unless AUTH_DEV_MODE=true")
 	}
 	devUsers, err := ParseDevUsers(getenv("AUTH_DEV_USERS"))
 	if err != nil {
@@ -681,9 +795,11 @@ func Load(getenv func(string) string) (*Config, error) {
 		DatabaseURL:       dbURL,
 		Port:              port,
 		InternalPort:      internalPort,
+		LogLevel:          logLevel,
 		DisplayName:       displayName,
 		Theme:             theme,
 		PublicIssuerURL:   publicIssuer,
+		KeyRing:           keyRing,
 		Clients:           clients,
 		AllowedOrigins:    allowedOrigins,
 		TrustedProxies:    trustedProxies,
