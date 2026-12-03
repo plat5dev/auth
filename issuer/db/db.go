@@ -18,9 +18,9 @@ import (
 const Schema = "users"
 
 const (
-	defaultMaxConns                  = 10
-	defaultStatementTimeout          = "15s"
-	defaultIdleInTransactionTimeout  = "5s"
+	defaultMaxConns                 = 10
+	defaultStatementTimeout         = "15s"
+	defaultIdleInTransactionTimeout = "5s"
 )
 
 var schemaNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)

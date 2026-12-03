@@ -184,12 +184,12 @@ type PostgresSigningKeyStore struct {
 	sfActive singleflight.Group
 	sfJWKS   singleflight.Group
 
-	mu              sync.Mutex
-	cachedActive    *ActiveSigningKey
-	activeExp       time.Time
-	cachedJWKS      *jose.JSONWebKeySet
-	jwksExp         time.Time
-	lastForcedJWKS  time.Time
+	mu             sync.Mutex
+	cachedActive   *ActiveSigningKey
+	activeExp      time.Time
+	cachedJWKS     *jose.JSONWebKeySet
+	jwksExp        time.Time
+	lastForcedJWKS time.Time
 }
 
 // NewPostgresSigningKeyStore constructs a PostgresSigningKeyStore.

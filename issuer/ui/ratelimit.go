@@ -80,10 +80,10 @@ func (m *MemoryRateLimiter) pruneLocked(now time.Time) {
 		// Prefer evicting the earliest-expiring non-throttled bucket so active
 		// throttled keys stay pinned in memory until their window naturally resets.
 		var (
-			victimKey        string
-			victimReset      time.Time
-			victimThrottled  = true
-			haveVictim       bool
+			victimKey       string
+			victimReset     time.Time
+			victimThrottled = true
+			haveVictim      bool
 		)
 		for k, b := range m.buckets {
 			throttled := b.count >= b.limit
