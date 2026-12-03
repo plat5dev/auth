@@ -26,7 +26,7 @@ func TestBuildResourceEnvOverridesDefaults(t *testing.T) {
 	}
 	attrs := make(map[string]string)
 	for _, kv := range res.Attributes() {
-		attrs[string(kv.Key)] = kv.Value.Emit()
+		attrs[string(kv.Key)] = kv.Value.String()
 	}
 	if attrs["service.name"] != "operator-auth" {
 		t.Fatalf("service.name=%q, want operator-auth (attrs=%v)", attrs["service.name"], attrs)

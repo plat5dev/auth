@@ -149,7 +149,7 @@ func readBoundedFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if info, err := f.Stat(); err == nil && info.Size() > maxConfigFileBytes {
 		return nil, fmt.Errorf("file exceeds %d bytes", maxConfigFileBytes)
 	}

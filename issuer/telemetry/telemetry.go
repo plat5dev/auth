@@ -123,9 +123,10 @@ func (h *traceHandler) Handle(ctx context.Context, r slog.Record) error {
 	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 		var hasTrace, hasSpan bool
 		r.Attrs(func(a slog.Attr) bool {
-			if a.Key == "trace_id" {
+			switch a.Key {
+			case "trace_id":
 				hasTrace = true
-			} else if a.Key == "span_id" {
+			case "span_id":
 				hasSpan = true
 			}
 			return !hasTrace || !hasSpan

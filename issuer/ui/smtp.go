@@ -90,7 +90,7 @@ func sendSMTP(ctx context.Context, cfg config.SMTPConfig, to, subject, body stri
 	if err != nil {
 		return fmt.Errorf("smtp dial %s: %w", addr, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	deadline := time.Now().Add(smtpSessionTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -108,7 +108,7 @@ func sendSMTP(ctx context.Context, cfg config.SMTPConfig, to, subject, body stri
 	if err != nil {
 		return fmt.Errorf("smtp client: %w", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if cfg.Port != 465 {
 		if ok, _ := client.Extension("STARTTLS"); ok {
