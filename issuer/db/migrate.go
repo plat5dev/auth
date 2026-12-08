@@ -155,32 +155,32 @@ func migrateSchema(ctx context.Context, pool *pgxpool.Pool, schema, appRole stri
 	if err != nil {
 		return err
 	}
-	unknown, err := unknownAppliedVersions(ctx, conn, migrations, versions)
+	applied, err := readAppliedVersions(ctx, conn, migrations)
 	if err != nil {
 		return err
 	}
-	if len(unknown) > 0 {
-		if opts.Strict {
-			return fmt.Errorf("schema has migration(s) %v unknown to this build (latest known: %s)", unknown, LatestVersion())
-		}
+	ahead, err := checkVersionHistory(applied, versions, opts.Strict)
+	if err != nil {
+		return err
+	}
+	if len(ahead) > 0 {
 		// B-1 rollback safety: do not fail or clobber newer role grants when rolling back to an older binary.
 		logger.Warn("database schema is ahead of this binary; skipping migration and role re-grant for rollback safety",
 			"schema", schema,
-			"unknown_versions", strings.Join(unknown, ","),
+			"ahead_versions", strings.Join(ahead, ","),
 			"latest_known", LatestVersion(),
 		)
 		return nil
 	}
 
+	appliedSet := make(map[string]bool, len(applied))
+	for _, v := range applied {
+		appliedSet[v] = true
+	}
+
 	for _, name := range versions {
 		version := strings.TrimSuffix(name, ".sql")
-		var exists bool
-		if err := conn.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM `+migrations+` WHERE version = $1)`, version,
-		).Scan(&exists); err != nil {
-			return fmt.Errorf("check migration %s: %w", version, err)
-		}
-		if exists {
+		if appliedSet[version] {
 			continue
 		}
 
@@ -239,13 +239,198 @@ func applyNoTransaction(ctx context.Context, conn *pgxpool.Conn, quotedSchema, m
 	if _, err := conn.Exec(ctx, "SET search_path TO "+quotedSchema); err != nil {
 		return fmt.Errorf("set search_path for %s: %w", version, err)
 	}
-	if _, err := conn.Exec(ctx, body); err != nil {
-		return fmt.Errorf("apply non-transactional migration %s: %w", version, err)
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(resetCtx, "RESET search_path"); err != nil {
+			_ = conn.Conn().Close(resetCtx)
+		}
+	}()
+	// Execute each top-level statement separately so PostgreSQL does not wrap a
+	// multi-statement simple query in an implicit transaction block (which would
+	// reject CREATE/DROP INDEX CONCURRENTLY with SQLSTATE 25001).
+	for i, stmt := range splitSQLStatements(body) {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("apply non-transactional migration %s (statement %d): %w", version, i+1, err)
+		}
 	}
 	if _, err := conn.Exec(ctx, `INSERT INTO `+migrations+` (version) VALUES ($1)`, version); err != nil {
 		return fmt.Errorf("record migration %s: %w", version, err)
 	}
 	return nil
+}
+
+func isSQLIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isSQLIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isSQLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f'
+}
+
+func matchDollarQuoteTag(sql string, pos int) int {
+	if pos >= len(sql) || sql[pos] != '$' {
+		return 0
+	}
+	if pos+1 < len(sql) && sql[pos+1] == '$' {
+		return 2
+	}
+	if pos+1 >= len(sql) || !isSQLIdentStart(sql[pos+1]) {
+		return 0
+	}
+	j := pos + 2
+	for j < len(sql) && isSQLIdentChar(sql[j]) {
+		j++
+	}
+	if j < len(sql) && sql[j] == '$' {
+		return j - pos + 1
+	}
+	return 0
+}
+
+// splitSQLStatements splits a PostgreSQL script into individual top-level
+// statements delimited by ';', preserving single-quoted strings (including
+// E'...' escapes), double-quoted identifiers, dollar-quoted blocks ($$...$$
+// and $tag$...$tag$), single-line comments (--), and nested block comments
+// (/* ... */). Comment-only or empty chunks are omitted.
+func splitSQLStatements(sql string) []string {
+	var stmts []string
+	var buf strings.Builder
+	hasCode := false
+
+	for i := 0; i < len(sql); {
+		b := sql[i]
+
+		if b == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			start := i
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) && sql[i] == '\n' {
+				i++
+			}
+			if hasCode {
+				buf.WriteString(sql[start:i])
+			}
+			continue
+		}
+
+		if b == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			start := i
+			i += 2
+			depth := 1
+			for i < len(sql) && depth > 0 {
+				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+					depth++
+					i += 2
+				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if hasCode {
+				buf.WriteString(sql[start:i])
+			}
+			continue
+		}
+
+		if b == '\'' {
+			hasCode = true
+			isEscapeStr := i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i == 1 || !isSQLIdentChar(sql[i-2]))
+			start := i
+			i++
+			for i < len(sql) {
+				if isEscapeStr && sql[i] == '\\' && i+1 < len(sql) {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			buf.WriteString(sql[start:i])
+			continue
+		}
+
+		if b == '"' {
+			hasCode = true
+			start := i
+			i++
+			for i < len(sql) {
+				if sql[i] == '"' {
+					if i+1 < len(sql) && sql[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			buf.WriteString(sql[start:i])
+			continue
+		}
+
+		if b == '$' {
+			if tagLen := matchDollarQuoteTag(sql, i); tagLen > 0 {
+				hasCode = true
+				tag := sql[i : i+tagLen]
+				start := i
+				i += tagLen
+				if idx := strings.Index(sql[i:], tag); idx >= 0 {
+					i += idx + tagLen
+				} else {
+					i = len(sql)
+				}
+				buf.WriteString(sql[start:i])
+				continue
+			}
+		}
+
+		if b == ';' {
+			if hasCode {
+				if stmt := strings.TrimSpace(buf.String()); stmt != "" {
+					stmts = append(stmts, stmt)
+				}
+				buf.Reset()
+				hasCode = false
+			}
+			i++
+			continue
+		}
+
+		if isSQLSpace(b) {
+			if hasCode {
+				buf.WriteByte(b)
+			}
+			i++
+			continue
+		}
+
+		hasCode = true
+		buf.WriteByte(b)
+		i++
+	}
+
+	if hasCode {
+		if stmt := strings.TrimSpace(buf.String()); stmt != "" {
+			stmts = append(stmts, stmt)
+		}
+	}
+	return stmts
 }
 
 func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole string) error {
@@ -360,11 +545,7 @@ func CheckAppRoleSchema(ctx context.Context, pool *pgxpool.Pool, schema string) 
 	return nil
 }
 
-func unknownAppliedVersions(ctx context.Context, conn *pgxpool.Conn, migrations string, files []string) ([]string, error) {
-	known := make(map[string]bool, len(files))
-	for _, name := range files {
-		known[strings.TrimSuffix(name, ".sql")] = true
-	}
+func readAppliedVersions(ctx context.Context, conn *pgxpool.Conn, migrations string) ([]string, error) {
 	rows, err := conn.Query(ctx, `SELECT version FROM `+migrations+` ORDER BY version`)
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
@@ -373,11 +554,49 @@ func unknownAppliedVersions(ctx context.Context, conn *pgxpool.Conn, migrations 
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
-	var unknown []string
-	for _, v := range applied {
-		if !known[v] {
-			unknown = append(unknown, v)
+	return applied, nil
+}
+
+// checkVersionHistory inspects applied versions against known embedded files.
+// Returns strictly-ahead versions only when !strict, every unknown applied
+// version is strictly greater than the latest known migration, and every known
+// migration is already applied; fails closed on strict mode or divergent history.
+func checkVersionHistory(applied, files []string, strict bool) ([]string, error) {
+	known := make(map[string]bool, len(files))
+	var latest string
+	for _, f := range files {
+		v := strings.TrimSuffix(f, ".sql")
+		known[v] = true
+		if v > latest {
+			latest = v
 		}
 	}
-	return unknown, nil
+
+	var ahead []string
+	for _, v := range applied {
+		if known[v] {
+			continue
+		}
+		if strict {
+			return nil, fmt.Errorf("schema has migration %q that this build doesn't know (latest known: %s; strict mode enabled)", v, latest)
+		}
+		if latest != "" && v <= latest {
+			return nil, fmt.Errorf("schema has divergent migration %q not newer than binary latest %q; manual intervention required", v, latest)
+		}
+		ahead = append(ahead, v)
+	}
+	if len(ahead) > 0 {
+		// Ensure every migration known to this binary is already applied before treating DB as cleanly ahead.
+		appliedSet := make(map[string]bool, len(applied))
+		for _, v := range applied {
+			appliedSet[v] = true
+		}
+		for _, f := range files {
+			v := strings.TrimSuffix(f, ".sql")
+			if !appliedSet[v] {
+				return nil, fmt.Errorf("schema is missing known migration %q while also carrying ahead migration %q; divergent history", v, ahead[0])
+			}
+		}
+	}
+	return ahead, nil
 }

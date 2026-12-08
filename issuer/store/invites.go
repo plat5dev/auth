@@ -65,11 +65,23 @@ func (s *PostgresStore) FindValidInvite(ctx context.Context, token string) (*Inv
 	return &inv, nil
 }
 
-// RedeemInvite atomically validates and marks an invite used, inserts the
-// password credential, and creates the user account. Email-locked invites mark
-// email_verified = true; unlocked invites (where the user chooses any email
-// without inbox verification) mark email_verified = false until verified.
+// RedeemInvite atomically validates and marks an email-locked invite used,
+// inserts the password credential, and creates the verified user account
+// (email_verified = true). Unlocked invites require email verification via
+// RedeemInviteWithCode and return RedeemCodeInvalid if called without a code.
 func (s *PostgresStore) RedeemInvite(ctx context.Context, token, email, passwordHash string) (RedeemStatus, *Invite, User, error) {
+	return s.redeemInvite(ctx, token, "", email, passwordHash)
+}
+
+// RedeemInviteWithCode atomically validates an invite, consumes the matching
+// invite email verification code (codeID), inserts the password credential,
+// marks the invite used, and creates the verified user account
+// (email_verified = true).
+func (s *PostgresStore) RedeemInviteWithCode(ctx context.Context, token, codeID, email, passwordHash string) (RedeemStatus, *Invite, User, error) {
+	return s.redeemInvite(ctx, token, codeID, email, passwordHash)
+}
+
+func (s *PostgresStore) redeemInvite(ctx context.Context, token, codeID, email, passwordHash string) (RedeemStatus, *Invite, User, error) {
 	start := time.Now()
 	tokenHash := crypto.SHA256Hex(token)
 	var status RedeemStatus
@@ -82,7 +94,7 @@ func (s *PostgresStore) RedeemInvite(ctx context.Context, token, email, password
 			SELECT id, email, expires_at, used_at, created_at
 			FROM auth_invites
 			WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
-			FOR UPDATE
+			FOR NO KEY UPDATE
 		`, tokenHash).Scan(&inv.ID, &lockedEmail, &inv.ExpiresAt, &inv.UsedAt, &inv.CreatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			status = RedeemInvalid
@@ -96,6 +108,28 @@ func (s *PostgresStore) RedeemInvite(ctx context.Context, token, email, password
 		emailLocked := inv.Email != ""
 		if emailLocked {
 			targetEmail = NormalizeEmail(inv.Email)
+		} else {
+			if codeID == "" {
+				status = RedeemCodeInvalid
+				return nil
+			}
+			codeTag, err := tx.Exec(ctx, `
+				UPDATE verification_codes
+				SET used_at = now(), password_hash = NULL
+				WHERE id = $1
+				  AND purpose = $2
+				  AND invite_id = $3
+				  AND email = $4
+				  AND used_at IS NULL
+				  AND expires_at > now()
+			`, codeID, string(PurposeInvite), inv.ID, targetEmail)
+			if err != nil {
+				return err
+			}
+			if codeTag.RowsAffected() == 0 {
+				status = RedeemCodeInvalid
+				return nil
+			}
 		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO password_credentials (email, password_hash, updated_at)
@@ -116,7 +150,14 @@ func (s *PostgresStore) RedeemInvite(ctx context.Context, token, email, password
 		`, inv.ID).Scan(&inv.UsedAt); err != nil {
 			return err
 		}
-		userOut, err = getOrCreateUserTx(ctx, tx, "password", targetEmail, emailLocked)
+		if _, err := tx.Exec(ctx, `
+			UPDATE verification_codes
+			SET used_at = now(), password_hash = NULL
+			WHERE invite_id = $1 AND used_at IS NULL
+		`, inv.ID); err != nil {
+			return err
+		}
+		userOut, err = getOrCreateUserTx(ctx, tx, "password", targetEmail, true)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,12 @@ import (
 	"github.com/plat5dev/auth/store"
 	"github.com/plat5dev/auth/ui"
 )
+
+func (s *Server) consumeCodeBestEffort(ctx context.Context, codeID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_, _ = s.store.ConsumeVerificationCode(cleanupCtx, codeID)
+}
 
 func (s *Server) renderBrowserError(w http.ResponseWriter, status int, title, heading, msg, backHref, backLabel string) {
 	writeHTML(w, status, ui.RenderErrorPage(s.renderCtx(), title, heading, msg, backHref, backLabel), ui.BuildHTMLSecurityHeaders(), nil)
@@ -226,7 +233,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, reqID st
 			return
 		}
 		if err := s.sendCode(r.Context(), email, code); err != nil {
-			_, _ = s.store.ConsumeVerificationCode(r.Context(), codeID)
+			s.consumeCodeBestEffort(r.Context(), codeID)
 			var deliveryErr *ui.ErrEmailDelivery
 			if errors.As(err, &deliveryErr) {
 				writeHTML(w, http.StatusServiceUnavailable, ui.RenderRegisterPage(s.renderCtx(), email, deliveryErr.ClientMessage), secHeaders, nil)
@@ -402,7 +409,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request, reqID strin
 				return
 			}
 			if err := s.sendCode(r.Context(), email, code); err != nil {
-				_, _ = s.store.ConsumeVerificationCode(r.Context(), codeID)
+				s.consumeCodeBestEffort(r.Context(), codeID)
 				var deliveryErr *ui.ErrEmailDelivery
 				if errors.As(err, &deliveryErr) {
 					writeHTML(w, http.StatusServiceUnavailable, ui.RenderResetPage(s.renderCtx(), email, deliveryErr.ClientMessage), ui.BuildHTMLSecurityHeaders(), nil)
@@ -522,6 +529,9 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 	renderInvalid := func() {
 		writeHTML(w, http.StatusGone, ui.RenderInviteUnavailablePage(s.renderCtx()), secHeaders, nil)
 	}
+	renderUnlockedUnavailable := func() {
+		writeHTML(w, http.StatusServiceUnavailable, ui.RenderInviteEmailVerificationUnavailablePage(s.renderCtx()), secHeaders, nil)
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -544,6 +554,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 			renderInvalid()
 			return
 		}
+		if inv.Email == "" && !s.cfg.DevMode && !s.cfg.SMTP.Configured() {
+			renderUnlockedUnavailable()
+			return
+		}
 		writeHTML(w, http.StatusOK, ui.RenderInviteFormPage(s.renderCtx(), inv.Email, inv.Email, ""), secHeaders, nil)
 
 	case http.MethodPost:
@@ -552,6 +566,11 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 			return
 		}
 		ip := s.resolveClientIP(r)
+		form, ok := parseFormBody(r)
+		if ok && form.Get("step") == "verify" {
+			s.handleUnlockedInviteVerify(w, r, token, ip, form, secHeaders, reqID)
+			return
+		}
 		if retry := s.checkRateLimit("invite", "ip", ip); retry > 0 {
 			s.metrics.RecordDecision("deny")
 			s.metrics.RecordFailure("invite", "rate_limited")
@@ -570,7 +589,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 			renderInvalid()
 			return
 		}
-		form, ok := parseFormBody(r)
+		if inv.Email == "" && !s.cfg.DevMode && !s.cfg.SMTP.Configured() {
+			renderUnlockedUnavailable()
+			return
+		}
 		if !ok {
 			writeHTML(w, http.StatusBadRequest, ui.RenderInviteFormPage(s.renderCtx(), inv.Email, inv.Email, "Invalid form submission."), secHeaders, nil)
 			return
@@ -619,6 +641,50 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 			s.renderBrowserUnavailable(w, "", "")
 			return
 		}
+
+		if inv.Email == "" {
+			code, err := crypto.GenerateSixDigitCode()
+			if err != nil {
+				s.renderBrowserInternalError(w, "", "")
+				return
+			}
+			challenge, err := crypto.RandomToken(32)
+			if err != nil {
+				s.renderBrowserInternalError(w, "", "")
+				return
+			}
+			codeID, err := s.store.CreateVerificationCode(r.Context(), store.VerificationCode{
+				Purpose:      store.PurposeInvite,
+				Email:        email,
+				InviteID:     inv.ID,
+				CodeHash:     crypto.SHA256Hex(code + ":" + challenge),
+				PasswordHash: pwHash,
+				ExpiresAt:    time.Now().Add(verificationCodeTTL),
+			})
+			if err != nil {
+				if errors.Is(err, store.ErrInviteInvalid) {
+					renderInvalid()
+					return
+				}
+				s.logger.ErrorContext(r.Context(), "create invite verification code failed", "request_id", reqID, "err", err)
+				s.renderBrowserUnavailable(w, "", "")
+				return
+			}
+			if err := s.sendCode(r.Context(), email, code); err != nil {
+				s.consumeCodeBestEffort(r.Context(), codeID)
+				var deliveryErr *ui.ErrEmailDelivery
+				if errors.As(err, &deliveryErr) {
+					writeHTML(w, http.StatusServiceUnavailable, ui.RenderInviteFormPage(s.renderCtx(), "", email, deliveryErr.ClientMessage), secHeaders, nil)
+					return
+				}
+				s.renderBrowserInternalError(w, "", "")
+				return
+			}
+			http.SetCookie(w, buildInviteVerifyCookie(challenge, s.isSecure(r)))
+			writeHTML(w, http.StatusOK, ui.RenderInviteVerifyPage(s.renderCtx(), email, ""), secHeaders, nil)
+			return
+		}
+
 		status, _, _, err := s.store.RedeemInvite(r.Context(), token, email, pwHash)
 		if err != nil {
 			s.logger.ErrorContext(r.Context(), "redeem invite failed", "request_id", reqID, "err", err)
@@ -626,24 +692,119 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, token, req
 			return
 		}
 		switch status {
-		case store.RedeemInvalid:
-			renderInvalid()
-			return
+		case store.RedeemOK:
+			s.renderInviteSuccess(w, email, secHeaders)
 		case store.RedeemConflict:
 			writeHTML(w, http.StatusConflict, ui.RenderInviteFormPage(s.renderCtx(), inv.Email, email, "An account with this email already exists. Try signing in."), secHeaders, nil)
-			return
+		default:
+			renderInvalid()
 		}
-		s.metrics.RecordDecision("allow")
-		s.metrics.RecordSuccess("invite")
-		continueOrigin := ""
-		if len(s.cfg.AllowedOrigins) > 0 {
-			continueOrigin = s.cfg.AllowedOrigins[0]
-		}
-		writeHTML(w, http.StatusOK, ui.RenderInviteSuccessPage(s.renderCtx(), email, continueOrigin), secHeaders, nil)
 
 	default:
 		s.renderBrowserMethodNotAllowed(w, "GET, POST")
 	}
+}
+
+func (s *Server) handleUnlockedInviteVerify(w http.ResponseWriter, r *http.Request, token, ip string, form url.Values, secHeaders map[string]string, reqID string) {
+	if retry := s.checkRateLimit("inviteVerify", "ip", ip); retry > 0 {
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "rate_limited")
+		writeHTML(w, http.StatusTooManyRequests,
+			ui.RenderErrorPage(s.renderCtx(), "Too Many Requests", "Too many attempts", "Too many verification attempts. Please try again shortly.", "", ""),
+			secHeaders, map[string]string{"Retry-After": strconv.Itoa(retry)})
+		return
+	}
+	inv, err := s.store.FindValidInvite(r.Context(), token)
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "lookup invite failed", "request_id", reqID, "err", err)
+		s.renderBrowserUnavailable(w, "", "")
+		return
+	}
+	if inv == nil {
+		writeHTML(w, http.StatusGone, ui.RenderInviteUnavailablePage(s.renderCtx()), secHeaders, nil)
+		return
+	}
+	if inv.Email != "" {
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteFormPage(s.renderCtx(), inv.Email, inv.Email, "Invalid form submission."), secHeaders, nil)
+		return
+	}
+	if !s.cfg.DevMode && !s.cfg.SMTP.Configured() {
+		writeHTML(w, http.StatusServiceUnavailable, ui.RenderInviteEmailVerificationUnavailablePage(s.renderCtx()), secHeaders, nil)
+		return
+	}
+
+	email := store.NormalizeEmail(form.Get("email"))
+	code := strings.TrimSpace(form.Get("code"))
+	if !store.IsValidEmail(email) {
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteFormPage(s.renderCtx(), "", email, "Please enter a valid email address."), secHeaders, nil)
+		return
+	}
+	if retry := s.checkRateLimit("inviteVerify", "email", email); retry > 0 {
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "rate_limited")
+		writeHTML(w, http.StatusTooManyRequests, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Too many verification attempts. Please try again shortly."), secHeaders, map[string]string{"Retry-After": strconv.Itoa(retry)})
+		return
+	}
+	challengeCookie, err := r.Cookie(inviteVerifyCookieName(s.isSecure(r)))
+	if err != nil || challengeCookie.Value == "" {
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "invalid_code")
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Verification code expired or invalid. Request a new code below."), secHeaders, nil)
+		return
+	}
+
+	claimed, err := s.store.ClaimVerificationAttempt(r.Context(), store.PurposeInvite, email, inv.ID, maxVerificationAttempts)
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "claim invite verification code failed", "request_id", reqID, "err", err)
+		s.renderBrowserUnavailable(w, "", "")
+		return
+	}
+	if claimed == nil {
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "invalid_code")
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Verification code expired or too many attempts. Request a new code below."), secHeaders, nil)
+		return
+	}
+	if !crypto.ConstantTimeEqual(crypto.SHA256Hex(code+":"+challengeCookie.Value), claimed.CodeHash) {
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "invalid_code")
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Invalid verification code."), secHeaders, nil)
+		return
+	}
+	if claimed.PasswordHash == "" {
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Verification code is no longer valid. Request a new code below."), secHeaders, nil)
+		return
+	}
+
+	status, _, _, err := s.store.RedeemInviteWithCode(r.Context(), token, claimed.ID, email, claimed.PasswordHash)
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "redeem unlocked invite failed", "request_id", reqID, "err", err)
+		s.renderBrowserUnavailable(w, "", "")
+		return
+	}
+	switch status {
+	case store.RedeemOK:
+		http.SetCookie(w, clearInviteVerifyCookie(s.isSecure(r)))
+		s.renderInviteSuccess(w, email, secHeaders)
+	case store.RedeemCodeInvalid:
+		s.metrics.RecordDecision("deny")
+		s.metrics.RecordFailure("invite", "invalid_code")
+		writeHTML(w, http.StatusBadRequest, ui.RenderInviteVerifyPage(s.renderCtx(), email, "Verification code is no longer valid. Request a new code below."), secHeaders, nil)
+	case store.RedeemConflict:
+		writeHTML(w, http.StatusConflict, ui.RenderInviteFormPage(s.renderCtx(), "", email, "An account with this email already exists. Try signing in."), secHeaders, nil)
+	default:
+		writeHTML(w, http.StatusGone, ui.RenderInviteUnavailablePage(s.renderCtx()), secHeaders, nil)
+	}
+}
+
+func (s *Server) renderInviteSuccess(w http.ResponseWriter, email string, secHeaders map[string]string) {
+	s.metrics.RecordDecision("allow")
+	s.metrics.RecordSuccess("invite")
+	continueOrigin := ""
+	if len(s.cfg.AllowedOrigins) > 0 {
+		continueOrigin = s.cfg.AllowedOrigins[0]
+	}
+	writeHTML(w, http.StatusOK, ui.RenderInviteSuccessPage(s.renderCtx(), email, continueOrigin), secHeaders, nil)
 }
 
 func (s *Server) completeAuthorization(w http.ResponseWriter, r *http.Request, sess *store.AuthSession, email, reqID string) {

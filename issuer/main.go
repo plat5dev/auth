@@ -44,7 +44,7 @@ func main() {
 	case "migrate":
 		err = runMigrate(args)
 	case "healthcheck":
-		err = runHealthcheck()
+		err = runHealthcheck(args)
 	case "keys":
 		err = runKeys(args)
 	case "user":
@@ -83,7 +83,7 @@ func printUsage() {
 Usage:
   auth serve                                     Start the HTTP issuer and internal health/metrics server
   auth migrate [--strict]                        Run database migrations and grant APP_ROLE (default: auth_app)
-  auth healthcheck                               Probe http://127.0.0.1:<INTERNAL_PORT>/health/ready (for container healthchecks)
+  auth healthcheck [--live]                      Probe internal /health/ready (readiness, default) or /health/live (liveness)
   auth keys rotate [--revoke-previous]           Generate and activate a new ES256 signing key
   auth keys list                                 List signing keys and revocation/encryption status
   auth keys revoke <kid>                         Revoke an inactive signing key (removes from JWKS)
@@ -95,22 +95,56 @@ Usage:
   auth invite revoke <id>                        Revoke an invite by ID`)
 }
 
-func runHealthcheck() error {
+func newHealthcheckClient() *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// runHealthcheck probes the internal HTTP server on 127.0.0.1:<INTERNAL_PORT>.
+// By default it checks readiness via /health/ready (verifies PostgreSQL connectivity
+// and returns 503 while draining); pass --live to check liveness via /health/live
+// (process-only liveness, independent of database availability or shutdown drain).
+func runHealthcheck(args []string) error {
+	return runHealthcheckWithClient(args, newHealthcheckClient())
+}
+
+func runHealthcheckWithClient(args []string, client *http.Client) error {
+	path, err := parseHealthcheckPath(args)
+	if err != nil {
+		return err
+	}
 	internalPort, err := config.ParsePort("INTERNAL_PORT", os.Getenv("INTERNAL_PORT"), 5001)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health/ready", internalPort))
+	target := fmt.Sprintf("http://127.0.0.1:%d%s", internalPort, path)
+	resp, err := client.Get(target)
 	if err != nil {
 		return err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("healthcheck %s returned HTTP %d", target, resp.StatusCode)
 	}
 	return nil
+}
+
+func parseHealthcheckPath(args []string) (string, error) {
+	path := "/health/ready"
+	for _, a := range args {
+		switch a {
+		case "--live":
+			path = "/health/live"
+		default:
+			return "", fmt.Errorf("unknown flag for healthcheck: %s", a)
+		}
+	}
+	return path, nil
 }
 
 func runMigrate(args []string) error {
@@ -157,6 +191,9 @@ func runMigrate(args []string) error {
 func runServe() error {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
+		return err
+	}
+	if err := crypto.SetArgon2Concurrency(cfg.Argon2Concurrency); err != nil {
 		return err
 	}
 	logger := telemetry.NewLogger(os.Stdout, cfg.LogLevel)
@@ -612,6 +649,27 @@ func runInvite(args []string) error {
 	}
 }
 
+func unlockedInviteEnvWarning(email string, getenv func(string) string) (string, error) {
+	if strings.TrimSpace(email) != "" {
+		return "", nil
+	}
+	devMode, err := config.ParseStrictBool("AUTH_DEV_MODE", getenv("AUTH_DEV_MODE"))
+	if err != nil {
+		return "", err
+	}
+	if devMode {
+		return "", nil
+	}
+	smtpCfg, err := config.ParseSMTPConfig(getenv)
+	if err != nil {
+		return "", err
+	}
+	if smtpCfg.Configured() {
+		return "", nil
+	}
+	return "warning: unlocked invites require SMTP email verification (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) or AUTH_DEV_MODE=true; auth serve will refuse redemption without SMTP. Pass --email <address> for an email-locked invite.", nil
+}
+
 func runInviteCreate(args []string) error {
 	var email, ttlStr string
 	for i := 0; i < len(args); i++ {
@@ -633,6 +691,10 @@ func runInviteCreate(args []string) error {
 		}
 	}
 	ttl, err := config.ParseTTL(ttlStr)
+	if err != nil {
+		return err
+	}
+	warn, err := unlockedInviteEnvWarning(email, os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -664,6 +726,9 @@ func runInviteCreate(args []string) error {
 	}
 	fmt.Printf("Expires:    %s\n", created.ExpiresAt.UTC().Format(time.RFC3339))
 	fmt.Printf("Invite URL: %s/invite/%s\n", issuerBase, created.Token)
+	if warn != "" {
+		fmt.Fprintln(os.Stderr, warn)
+	}
 	return nil
 }
 

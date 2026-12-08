@@ -313,6 +313,14 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request, reqID strin
 			s.writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, redirect_uri, and client_id are required")
 			return
 		}
+		// Load the active signing key BEFORE consuming the single-use auth code so a
+		// key-store error returns 503 cleanly without burning the authorization code.
+		activeKey, err := s.keys.ActiveKey(r.Context())
+		if err != nil {
+			s.logger.ErrorContext(r.Context(), "load active key failed", "request_id", reqID, "err", err)
+			s.writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "Service temporarily unavailable")
+			return
+		}
 		rec, err := s.store.ConsumeAuthCode(r.Context(), crypto.SHA256Hex(code))
 		if err != nil {
 			s.logger.ErrorContext(r.Context(), "consume auth code failed", "request_id", reqID, "err", err)
@@ -341,13 +349,6 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request, reqID strin
 			s.metrics.RecordDecision("deny")
 			s.metrics.RecordFailure("oauth", "pkce_failed")
 			s.writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
-			return
-		}
-
-		activeKey, err := s.keys.ActiveKey(r.Context())
-		if err != nil {
-			s.logger.ErrorContext(r.Context(), "load active key failed", "request_id", reqID, "err", err)
-			s.writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "Service temporarily unavailable")
 			return
 		}
 
@@ -434,6 +435,15 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request, reqID strin
 			s.writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
 			return
 		}
+		// Load the active signing key BEFORE rotating the refresh token so a key-load
+		// error returns 503 without consuming the old token (which would trigger
+		// replay-detection family revocation on client retry).
+		activeKey, err := s.keys.ActiveKey(r.Context())
+		if err != nil {
+			s.logger.ErrorContext(r.Context(), "load active key failed", "request_id", reqID, "err", err)
+			s.writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "Service temporarily unavailable")
+			return
+		}
 		nextRefresh, err := crypto.RandomToken(32)
 		if err != nil {
 			s.writeOAuthError(w, http.StatusInternalServerError, "server_error", "An unexpected error occurred")
@@ -482,11 +492,6 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request, reqID strin
 		}
 
 		rec := res.Record
-		activeKey, err := s.keys.ActiveKey(r.Context())
-		if err != nil {
-			s.writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "Service temporarily unavailable")
-			return
-		}
 		aud := rec.Audience
 		if aud == "" {
 			aud = rec.ClientID

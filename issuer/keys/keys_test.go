@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,15 +171,24 @@ func TestPostgresSigningKeyEncryptionRotationRevocationAndStaleJWKS(t *testing.T
 		t.Fatalf("ListKeys: %+v err=%v", meta, err)
 	}
 
-	// Stale-while-error: when cache expires and Postgres context is cancelled, PublicJWKS serves cached copy.
+	// Expired cache with cancelled caller context returns context.Canceled (never swallows cancellation).
 	ksRot.mu.Lock()
 	ksRot.jwksExp = time.Now().Add(-time.Minute)
 	ksRot.mu.Unlock()
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	staleJWKS, err := ksRot.PublicJWKS(cancelledCtx)
+	if _, err := ksRot.PublicJWKS(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for cancelled ctx with expired cache, got %v", err)
+	}
+
+	// Stale-while-error: when cache expires and the DB load fails, PublicJWKS serves cached copy.
+	ksRot.loadJWKSFn = func(context.Context) (jose.JSONWebKeySet, error) {
+		return jose.JSONWebKeySet{}, errors.New("db unavailable")
+	}
+	defer func() { ksRot.loadJWKSFn = nil }()
+	staleJWKS, err := ksRot.PublicJWKS(ctx)
 	if err != nil || len(staleJWKS.Keys) != 1 || staleJWKS.Keys[0].KeyID != active2.Kid {
-		t.Fatalf("expected stale-while-error JWKS, got %+v err=%v", staleJWKS, err)
+		t.Fatalf("expected stale-while-error JWKS on DB error, got %+v err=%v", staleJWKS, err)
 	}
 }
 
@@ -301,4 +314,333 @@ func TestSignAndVerifyTokenContracts(t *testing.T) {
 	if _, err := ks.VerifyAccessToken(ctx, expired, "https://auth.example.com"); err == nil {
 		t.Fatal("expected expired token to fail verification")
 	}
+}
+
+func TestSingleflightLeaderCancellationDoesNotFailFollower(t *testing.T) {
+	wantKey, _, _, err := generateES256Key()
+	if err != nil {
+		t.Fatalf("generateES256Key: %v", err)
+	}
+
+	t.Run("ActiveKey", func(t *testing.T) {
+		ks := NewPostgresSigningKeyStore(nil, nil, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		var sawDeadline atomic.Bool
+		var sfCanceled atomic.Bool
+
+		ks.loadActiveFn = func(sfCtx context.Context) (*ActiveSigningKey, error) {
+			calls.Add(1)
+			if dl, ok := sfCtx.Deadline(); ok && time.Until(dl) <= keyLoadTimeout+time.Second {
+				sawDeadline.Store(true)
+			}
+			close(started)
+			select {
+			case <-sfCtx.Done():
+				sfCanceled.Store(true)
+				return nil, sfCtx.Err()
+			case <-release:
+				return wantKey, nil
+			}
+		}
+
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		defer leaderCancel()
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, err := ks.ActiveKey(leaderCtx)
+			leaderErrCh <- err
+		}()
+
+		// Wait until leader owns the singleflight slot.
+		<-started
+
+		// Launch concurrent follower sharing the in-flight DB load.
+		type followerRes struct {
+			key *ActiveSigningKey
+			err error
+		}
+		followerCh := make(chan followerRes, 1)
+		go func() {
+			k, err := ks.ActiveKey(context.Background())
+			followerCh <- followerRes{key: k, err: err}
+		}()
+
+		// Give the follower a moment to subscribe to the same singleflight group,
+		// then cancel the leader before the DB query completes.
+		time.Sleep(15 * time.Millisecond)
+		leaderCancel()
+
+		select {
+		case err := <-leaderErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader did not return promptly after cancellation")
+		}
+
+		// Complete the detached singleflight load; follower MUST succeed!
+		close(release)
+
+		select {
+		case res := <-followerCh:
+			if res.err != nil {
+				t.Fatalf("follower failed after leader cancellation: %v", res.err)
+			}
+			if res.key == nil || res.key.Kid != wantKey.Kid {
+				t.Fatalf("follower key = %+v, want kid %q", res.key, wantKey.Kid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("follower timed out waiting for singleflight result")
+		}
+
+		if sfCanceled.Load() {
+			t.Fatal("detached singleflight context was cancelled when leader cancelled")
+		}
+		if !sawDeadline.Load() {
+			t.Fatal("detached singleflight context missing bounded timeout deadline")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("loadActiveFn calls = %d, want 1", got)
+		}
+
+		// Subsequent call hits warm cache without invoking loadActiveFn again.
+		cached, err := ks.ActiveKey(context.Background())
+		if err != nil || cached.Kid != wantKey.Kid || calls.Load() != 1 {
+			t.Fatalf("expected warm cache hit: key=%+v err=%v calls=%d", cached, err, calls.Load())
+		}
+	})
+
+	t.Run("PublicJWKS", func(t *testing.T) {
+		ks := NewPostgresSigningKeyStore(nil, nil, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		var sawDeadline atomic.Bool
+		var sfCanceled atomic.Bool
+
+		ks.loadJWKSFn = func(sfCtx context.Context) (jose.JSONWebKeySet, error) {
+			calls.Add(1)
+			if dl, ok := sfCtx.Deadline(); ok && time.Until(dl) <= keyLoadTimeout+time.Second {
+				sawDeadline.Store(true)
+			}
+			close(started)
+			select {
+			case <-sfCtx.Done():
+				sfCanceled.Store(true)
+				return jose.JSONWebKeySet{}, sfCtx.Err()
+			case <-release:
+				return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{wantKey.PublicJWK}}, nil
+			}
+		}
+
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		defer leaderCancel()
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, err := ks.PublicJWKS(leaderCtx)
+			leaderErrCh <- err
+		}()
+
+		<-started
+
+		type followerRes struct {
+			jwks jose.JSONWebKeySet
+			err  error
+		}
+		followerCh := make(chan followerRes, 1)
+		go func() {
+			jwks, err := ks.PublicJWKS(context.Background())
+			followerCh <- followerRes{jwks: jwks, err: err}
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		leaderCancel()
+
+		select {
+		case err := <-leaderErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader did not return promptly after cancellation")
+		}
+
+		close(release)
+
+		select {
+		case res := <-followerCh:
+			if res.err != nil {
+				t.Fatalf("follower PublicJWKS failed after leader cancellation: %v", res.err)
+			}
+			if len(res.jwks.Keys) != 1 || res.jwks.Keys[0].KeyID != wantKey.Kid {
+				t.Fatalf("follower jwks = %+v, want kid %q", res.jwks, wantKey.Kid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("follower PublicJWKS timed out waiting for singleflight result")
+		}
+
+		if sfCanceled.Load() {
+			t.Fatal("detached JWKS singleflight context was cancelled when leader cancelled")
+		}
+		if !sawDeadline.Load() {
+			t.Fatal("detached JWKS singleflight context missing bounded timeout deadline")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("loadJWKSFn calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("PublicJWKSWithWarmExpiredCache", func(t *testing.T) {
+		staleKey, _, _, err := generateES256Key()
+		if err != nil {
+			t.Fatalf("generateES256Key stale: %v", err)
+		}
+		var logBuf bytes.Buffer
+		ks := NewPostgresSigningKeyStore(nil, nil, WithLogger(slog.New(slog.NewTextHandler(&logBuf, nil))))
+		ks.cachedJWKS = &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{staleKey.PublicJWK}}
+		ks.jwksExp = time.Now().Add(-time.Minute)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		ks.loadJWKSFn = func(sfCtx context.Context) (jose.JSONWebKeySet, error) {
+			calls.Add(1)
+			close(started)
+			select {
+			case <-sfCtx.Done():
+				return jose.JSONWebKeySet{}, sfCtx.Err()
+			case <-release:
+				return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{wantKey.PublicJWK}}, nil
+			}
+		}
+
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		defer leaderCancel()
+		type jwksRes struct {
+			jwks jose.JSONWebKeySet
+			err  error
+		}
+		leaderCh := make(chan jwksRes, 1)
+		go func() {
+			got, err := ks.PublicJWKS(leaderCtx)
+			leaderCh <- jwksRes{jwks: got, err: err}
+		}()
+
+		<-started
+
+		followerCh := make(chan jwksRes, 1)
+		go func() {
+			got, err := ks.PublicJWKS(context.Background())
+			followerCh <- jwksRes{jwks: got, err: err}
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		leaderCancel()
+
+		select {
+		case res := <-leaderCh:
+			if !errors.Is(res.err, context.Canceled) {
+				t.Fatalf("leader err = %v (jwks=%+v), want context.Canceled", res.err, res.jwks)
+			}
+			if len(res.jwks.Keys) != 0 {
+				t.Fatalf("cancelled leader must not receive stale JWKS, got %+v", res.jwks)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader did not return promptly after cancellation")
+		}
+
+		close(release)
+
+		select {
+		case res := <-followerCh:
+			if res.err != nil {
+				t.Fatalf("follower failed after leader cancellation: %v", res.err)
+			}
+			if len(res.jwks.Keys) != 1 || res.jwks.Keys[0].KeyID != wantKey.Kid {
+				t.Fatalf("follower jwks = %+v, want refreshed kid %q", res.jwks, wantKey.Kid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("follower timed out waiting for refreshed JWKS")
+		}
+
+		if strings.Contains(logBuf.String(), "serving stale JWKS") {
+			t.Fatalf("leader cancellation must not log stale JWKS fallback, got logs: %s", logBuf.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("loadJWKSFn calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("PublicJWKSStaleFallbackOnlyOnDBErrorWhenNotForced", func(t *testing.T) {
+		staleKey, _, _, err := generateES256Key()
+		if err != nil {
+			t.Fatalf("generateES256Key stale: %v", err)
+		}
+		var logBuf bytes.Buffer
+		ks := NewPostgresSigningKeyStore(nil, nil, WithLogger(slog.New(slog.NewTextHandler(&logBuf, nil))))
+		ks.cachedJWKS = &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{staleKey.PublicJWK}}
+		ks.jwksExp = time.Now().Add(-time.Minute)
+
+		dbErr := errors.New("connection refused")
+		var calls atomic.Int32
+		ks.loadJWKSFn = func(context.Context) (jose.JSONWebKeySet, error) {
+			calls.Add(1)
+			return jose.JSONWebKeySet{}, dbErr
+		}
+
+		// Pre-cancelled context returns context.Canceled even with expired cached JWKS and never calls DB.
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := ks.PublicJWKS(cancelled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("PublicJWKS(cancelled) err = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 DB loads for pre-cancelled ctx, got %d", calls.Load())
+		}
+
+		// Live context with DB load error falls back to stale JWKS when !force.
+		got, err := ks.PublicJWKS(context.Background())
+		if err != nil || len(got.Keys) != 1 || got.Keys[0].KeyID != staleKey.Kid {
+			t.Fatalf("PublicJWKS DB error fallback: got=%+v err=%v, want stale kid %q", got, err, staleKey.Kid)
+		}
+		if !strings.Contains(logBuf.String(), "serving stale JWKS after database error") {
+			t.Fatalf("expected stale JWKS warning log on DB error, got: %s", logBuf.String())
+		}
+
+		// Forced refresh (unknown-kid path) returns the DB error instead of stale JWKS.
+		if _, err := ks.publicJWKS(context.Background(), true); !errors.Is(err, dbErr) {
+			t.Fatalf("publicJWKS(force=true) err = %v, want %v", err, dbErr)
+		}
+	})
+
+	t.Run("AlreadyCancelledContextDoesNotStartFlight", func(t *testing.T) {
+		ks := NewPostgresSigningKeyStore(nil, nil, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+		var activeCalls, jwksCalls atomic.Int32
+		ks.loadActiveFn = func(context.Context) (*ActiveSigningKey, error) {
+			activeCalls.Add(1)
+			return wantKey, nil
+		}
+		ks.loadJWKSFn = func(context.Context) (jose.JSONWebKeySet, error) {
+			jwksCalls.Add(1)
+			return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{wantKey.PublicJWK}}, nil
+		}
+
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := ks.ActiveKey(cancelled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ActiveKey(cancelled) err = %v, want context.Canceled", err)
+		}
+		if _, err := ks.PublicJWKS(cancelled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("PublicJWKS(cancelled) err = %v, want context.Canceled", err)
+		}
+		if activeCalls.Load() != 0 || jwksCalls.Load() != 0 {
+			t.Fatalf("expected 0 flights started for pre-cancelled ctx, got active=%d jwks=%d", activeCalls.Load(), jwksCalls.Load())
+		}
+	})
 }

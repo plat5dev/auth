@@ -31,6 +31,7 @@ const (
 	activeKeyCacheTTL   = 60 * time.Second
 	jwksCacheTTL        = 60 * time.Second
 	unknownKidCooldown  = 5 * time.Second
+	keyLoadTimeout      = 5 * time.Second
 	keyGenLockNamespace = 1886151028
 	keyGenLockKey       = 1801812339
 )
@@ -180,6 +181,8 @@ type PostgresSigningKeyStore struct {
 	metrics        *telemetry.Metrics
 	logger         *slog.Logger
 	now            func() time.Time
+	loadActiveFn   func(context.Context) (*ActiveSigningKey, error)
+	loadJWKSFn     func(context.Context) (jose.JSONWebKeySet, error)
 
 	sfActive singleflight.Group
 	sfJWKS   singleflight.Group
@@ -228,6 +231,9 @@ func (s *PostgresSigningKeyStore) InvalidateCache() {
 }
 
 func (s *PostgresSigningKeyStore) ActiveKey(ctx context.Context) (*ActiveSigningKey, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	if s.cachedActive != nil && s.now().Before(s.activeExp) {
 		k := s.cachedActive
@@ -236,7 +242,16 @@ func (s *PostgresSigningKeyStore) ActiveKey(ctx context.Context) (*ActiveSigning
 	}
 	s.mu.Unlock()
 
-	v, err, _ := s.sfActive.Do("active", func() (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	loadActive := s.loadOrCreateActive
+	if s.loadActiveFn != nil {
+		loadActive = s.loadActiveFn
+	}
+
+	ch := s.sfActive.DoChan("active", func() (any, error) {
 		// Re-check cache after winning singleflight slot.
 		s.mu.Lock()
 		if s.cachedActive != nil && s.now().Before(s.activeExp) {
@@ -246,7 +261,10 @@ func (s *PostgresSigningKeyStore) ActiveKey(ctx context.Context) (*ActiveSigning
 		}
 		s.mu.Unlock()
 
-		k, err := s.loadOrCreateActive(ctx)
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLoadTimeout)
+		defer cancel()
+
+		k, err := loadActive(sfCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -256,10 +274,16 @@ func (s *PostgresSigningKeyStore) ActiveKey(ctx context.Context) (*ActiveSigning
 		s.mu.Unlock()
 		return k, nil
 	})
-	if err != nil {
-		return nil, err
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*ActiveSigningKey), nil
 	}
-	return v.(*ActiveSigningKey), nil
 }
 
 func (s *PostgresSigningKeyStore) loadOrCreateActive(ctx context.Context) (*ActiveSigningKey, error) {
@@ -469,6 +493,9 @@ func (s *PostgresSigningKeyStore) PublicJWKS(ctx context.Context) (jose.JSONWebK
 }
 
 func (s *PostgresSigningKeyStore) publicJWKS(ctx context.Context, force bool) (jose.JSONWebKeySet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	if !force && s.cachedJWKS != nil && s.now().Before(s.jwksExp) {
 		jwks := cloneJWKS(s.cachedJWKS)
@@ -478,62 +505,101 @@ func (s *PostgresSigningKeyStore) publicJWKS(ctx context.Context, force bool) (j
 	stale := s.cachedJWKS
 	s.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return jose.JSONWebKeySet{}, err
+	}
+
+	loadJWKS := s.loadPublicJWKS
+	if s.loadJWKSFn != nil {
+		loadJWKS = s.loadJWKSFn
+	}
+
 	key := "jwks"
 	if force {
 		key = "jwks-force"
 	}
-	v, err, _ := s.sfJWKS.Do(key, func() (any, error) {
-		if _, err := s.ActiveKey(ctx); err != nil {
-			return nil, err
+	ch := s.sfJWKS.DoChan(key, func() (any, error) {
+		if !force {
+			s.mu.Lock()
+			if s.cachedJWKS != nil && s.now().Before(s.jwksExp) {
+				jwks := cloneJWKS(s.cachedJWKS)
+				s.mu.Unlock()
+				return jwks, nil
+			}
+			s.mu.Unlock()
 		}
-		start := time.Now()
-		rows, err := s.pool.Query(ctx, `
-			SELECT public_jwk
-			FROM signing_keys
-			WHERE revoked_at IS NULL
-			ORDER BY created_at DESC
-		`)
+
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLoadTimeout)
+		defer cancel()
+
+		jwks, err := loadJWKS(sfCtx)
 		if err != nil {
-			s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
-			return nil, fmt.Errorf("list public signing keys: %w", err)
-		}
-		defer rows.Close()
-
-		var keys []jose.JSONWebKey
-		for rows.Next() {
-			var raw []byte
-			if err := rows.Scan(&raw); err != nil {
-				s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
-				return nil, err
-			}
-			var jwk jose.JSONWebKey
-			if err := json.Unmarshal(raw, &jwk); err != nil {
-				s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
-				return nil, err
-			}
-			keys = append(keys, jwk)
-		}
-		if err := rows.Err(); err != nil {
-			s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
 			return nil, err
 		}
-		s.metrics.ObserveDB("keys_public_jwks", time.Since(start), nil)
-
-		jwks := jose.JSONWebKeySet{Keys: keys}
+		cached := cloneJWKS(&jwks)
 		s.mu.Lock()
-		s.cachedJWKS = &jwks
+		s.cachedJWKS = &cached
 		s.jwksExp = s.now().Add(jwksCacheTTL)
 		s.mu.Unlock()
-		return cloneJWKS(&jwks), nil
+		return cached, nil
 	})
-	if err != nil {
-		if stale != nil {
-			s.logger.WarnContext(ctx, "serving stale JWKS after database error", "err", err)
-			return cloneJWKS(stale), nil
+
+	select {
+	case <-ctx.Done():
+		return jose.JSONWebKeySet{}, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			if ctx.Err() != nil {
+				return jose.JSONWebKeySet{}, ctx.Err()
+			}
+			if !force && stale != nil {
+				s.logger.WarnContext(ctx, "serving stale JWKS after database error", "err", res.Err)
+				return cloneJWKS(stale), nil
+			}
+			return jose.JSONWebKeySet{}, res.Err
 		}
+		got := res.Val.(jose.JSONWebKeySet)
+		return cloneJWKS(&got), nil
+	}
+}
+
+func (s *PostgresSigningKeyStore) loadPublicJWKS(ctx context.Context) (jose.JSONWebKeySet, error) {
+	if _, err := s.ActiveKey(ctx); err != nil {
 		return jose.JSONWebKeySet{}, err
 	}
-	return v.(jose.JSONWebKeySet), nil
+	start := time.Now()
+	rows, err := s.pool.Query(ctx, `
+		SELECT public_jwk
+		FROM signing_keys
+		WHERE revoked_at IS NULL
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("list public signing keys: %w", err)
+	}
+	defer rows.Close()
+
+	var keys []jose.JSONWebKey
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
+			return jose.JSONWebKeySet{}, err
+		}
+		var jwk jose.JSONWebKey
+		if err := json.Unmarshal(raw, &jwk); err != nil {
+			s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
+			return jose.JSONWebKeySet{}, err
+		}
+		keys = append(keys, jwk)
+	}
+	if err := rows.Err(); err != nil {
+		s.metrics.ObserveDB("keys_public_jwks", time.Since(start), err)
+		return jose.JSONWebKeySet{}, err
+	}
+	s.metrics.ObserveDB("keys_public_jwks", time.Since(start), nil)
+	return jose.JSONWebKeySet{Keys: keys}, nil
 }
 
 func (s *PostgresSigningKeyStore) VerifyAccessToken(ctx context.Context, rawToken, expectedIssuer string) (*VerifiedTokenClaims, error) {

@@ -90,6 +90,15 @@ func RenderInviteUnavailablePage(rc RenderContext) string {
 	)
 }
 
+func RenderInviteEmailVerificationUnavailablePage(rc RenderContext) string {
+	return RenderErrorPage(rc,
+		"Email Verification Required",
+		"Email verification required",
+		"Unlocked invites require SMTP email verification to be configured; ask your administrator for an email-locked invite.",
+		"", "",
+	)
+}
+
 func RenderInviteSuccessPage(rc RenderContext, email, continueOrigin string) string {
 	continueLink := ""
 	if continueOrigin != "" {
@@ -217,8 +226,12 @@ func RenderResetVerifyPage(rc RenderContext, email, errMsg string) string {
 
 func RenderInviteFormPage(rc RenderContext, lockedEmail, emailVal, errMsg string) string {
 	readonlyAttr := ""
+	lead := "Enter your email and choose a password. We&apos;ll send a 6-digit verification code to confirm your email before activating your account. This invite link can only be used once."
+	btnLabel := "Continue"
 	if lockedEmail != "" {
 		readonlyAttr = "readonly"
+		lead = "Choose a password to activate your account. This invite link can only be used once."
+		btnLabel = "Create account"
 	}
 	return RenderAuthPage(PageOptions{
 		Title:       "Accept Invite",
@@ -226,15 +239,35 @@ func RenderInviteFormPage(rc RenderContext, lockedEmail, emailVal, errMsg string
 		Theme:       rc.Theme,
 		Body: fmt.Sprintf(`
 			<h1>You&apos;re invited to %s</h1>
-			<p>Choose a password to activate your account. This invite link can only be used once.</p>
+			<p>%s</p>
 			%s
 			<form method="POST">
 				<label>Email<input type="email" name="email" required maxlength="254" autocomplete="email" value="%s" %s /></label>
 				<label>Password (min 8 characters)<input type="password" name="password" required minlength="%d" maxlength="%d" autocomplete="new-password" /></label>
 				<label>Confirm password<input type="password" name="confirm" required minlength="%d" maxlength="%d" autocomplete="new-password" /></label>
-				<button type="submit">Create account</button>
+				<button type="submit">%s</button>
 			</form>`,
-			EscapeHTML(rc.DisplayName), errBanner(errMsg), EscapeHTML(emailVal), readonlyAttr,
-			crypto.MinPasswordLength, crypto.MaxPasswordLength, crypto.MinPasswordLength, crypto.MaxPasswordLength),
+			EscapeHTML(rc.DisplayName), lead, errBanner(errMsg), EscapeHTML(emailVal), readonlyAttr,
+			crypto.MinPasswordLength, crypto.MaxPasswordLength, crypto.MinPasswordLength, crypto.MaxPasswordLength, btnLabel),
+	})
+}
+
+func RenderInviteVerifyPage(rc RenderContext, email, errMsg string) string {
+	return RenderAuthPage(PageOptions{
+		Title:       "Verify email",
+		DisplayName: rc.DisplayName,
+		Theme:       rc.Theme,
+		Body: fmt.Sprintf(`
+			<h1>Check your email</h1>
+			<p>Enter the 6-digit verification code sent to <strong>%s</strong> to activate your account.</p>
+			%s
+			<form method="POST">
+				<input type="hidden" name="step" value="verify" />
+				<input type="hidden" name="email" value="%s" />
+				<label>Verification code<input type="text" name="code" required inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" autofocus /></label>
+				<button type="submit">Verify and create account</button>
+			</form>
+			<div class="links"><a href="">Request a new code</a></div>`,
+			EscapeHTML(email), errBanner(errMsg), EscapeHTML(email)),
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,8 @@ import (
 const (
 	sessionCookieHTTP       = "plat5_auth_session"
 	sessionCookieHTTPS      = "__Host-plat5_auth_session"
+	inviteVerifyCookieHTTP  = "plat5_invite_verify"
+	inviteVerifyCookieHTTPS = "__Host-plat5_invite_verify"
 	sessionTTL              = 20 * time.Minute
 	authCodeTTL             = 60 * time.Second
 	verificationCodeTTL     = 10 * time.Minute
@@ -60,6 +63,7 @@ var rateLimits = map[string]scopeLimits{
 	"reset":          {ip: rateLimitSpec{10, time.Minute}, email: rateLimitSpec{5, 10 * time.Minute}},
 	"resetVerify":    {ip: rateLimitSpec{20, time.Minute}, email: rateLimitSpec{10, time.Minute}},
 	"invite":         {ip: rateLimitSpec{20, time.Minute}, email: rateLimitSpec{10, 10 * time.Minute}},
+	"inviteVerify":   {ip: rateLimitSpec{20, time.Minute}, email: rateLimitSpec{10, time.Minute}},
 }
 
 var staticAssets = map[string]struct {
@@ -238,6 +242,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := resolveRequestID(r)
 	routeLabel, isCORS, isBrowser := classifyRoute(r.URL.Path, s.cfg.DevMode)
+	methodLabel := telemetry.NormalizeHTTPMethod(r.Method)
+	spanPath := r.URL.Path
+	if routeLabel == "/invite/:token" || strings.HasPrefix(r.URL.Path, "/invite/") {
+		spanPath = "/invite/:token"
+	}
 
 	// Extract inbound W3C traceparent ONLY from TRUSTED_PROXIES (B-3).
 	ctx := r.Context()
@@ -245,12 +254,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(r.Header))
 	}
 	tracer := otel.Tracer("auth")
-	ctx, span := tracer.Start(ctx, fmt.Sprintf("%s %s", r.Method, routeLabel),
+	ctx, span := tracer.Start(ctx, fmt.Sprintf("%s %s", methodLabel, routeLabel),
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(
-			attribute.String("http.request.method", r.Method),
+			attribute.String("http.request.method", methodLabel),
 			attribute.String("http.route", routeLabel),
-			attribute.String("url.path", r.URL.Path),
+			attribute.String("url.path", spanPath),
 			attribute.String("request_id", reqID),
 		),
 	)
@@ -289,7 +298,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sr.status >= 500 {
 			span.SetStatus(codes.Error, http.StatusText(sr.status))
 		}
-		s.metrics.ObserveHTTP(r.Method, routeLabel, sr.status, dur)
+		s.metrics.ObserveHTTP(methodLabel, routeLabel, sr.status, dur)
 		s.logger.InfoContext(ctx, "http request",
 			"request_id", reqID,
 			"method", r.Method,

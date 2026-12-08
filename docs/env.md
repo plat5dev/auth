@@ -21,9 +21,10 @@ For Plat5 Auth, an optional reference OpenID Connect 1.0 + OAuth 2.0 issuer writ
 | `TRUSTED_PROXIES` | Comma-separated IPv4/IPv6 addresses or CIDRs whose `X-Forwarded-For` header is trusted for rate limiting | Empty (trust no proxies) |
 | `AUTH_DISPLAY_NAME` | Password-challenge email copy, and login UI title when `AUTH_THEME_FILE` omits `title` | `Plat5` |
 | `AUTH_THEME_FILE` | Optional path to a Theme JSON object (max 1 MiB: `title`, `favicon`, `logo`, `background`, `primary`, `font`, `radius`, `css`) | Unset (bundled Plat5 theme) |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | Outbound SMTP for registration & password reset codes (`SMTP_PORT` default `587`, `SMTP_TLS_INSECURE` default `false`) | Required unless `AUTH_DEV_MODE=true` or `AUTH_DISABLE_SIGNUP=true` |
-| `AUTH_DISABLE_SIGNUP` | Disables public `/register`, `/register/verify`, and `prompt=create`. Pair with `auth user set` / `auth invite create` | `false` (`"true"` enables) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | Outbound SMTP for registration, password reset, and unlocked-invite verification codes (`SMTP_PORT` default `587`, `SMTP_TLS_INSECURE` default `false`) | Required unless `AUTH_DEV_MODE=true` or `AUTH_DISABLE_SIGNUP=true` (unlocked invites also require SMTP or `AUTH_DEV_MODE=true`) |
+| `AUTH_DISABLE_SIGNUP` | Disables public `/register`, `/register/verify`, and `prompt=create`. Pair with `auth user set` / `auth invite create --email <addr>` for zero-SMTP onboarding (unlocked invites require SMTP or `AUTH_DEV_MODE=true`) | `false` (`"true"` enables) |
 | `AUTH_TOKEN_EMAIL` | Controls verified `email` + `email_verified: true` claims in access tokens, ID tokens, and `/userinfo` | **`true`** (unset/empty/`"true"` emits; `"false"` omits) |
+| `AUTH_ARGON2_CONCURRENCY` | Max concurrent Argon2id password hashes/verifications (64 MiB each; integer `1`–`64`) | `min(max(2, GOMAXPROCS), 4)` (≤ 256 MiB peak) |
 | `AUTH_DEV_MODE` | Enables dev-only `POST /dev/token`, logging login codes when SMTP is incomplete, and plaintext key fallback. Never enable in production | `false` (`"true"` enables) |
 | `AUTH_DEV_USERS` | Dev-only seeded password logins (`email:password,...`). Requires `AUTH_DEV_MODE=true` | Unset (dev compose seeds `dev@example.com:password`) |
 | `USER_PASSWORD` | Non-interactive password input for `auth user set <email>` | Unset (prompts on TTY / reads stdin) |

@@ -1,8 +1,18 @@
 # OIDC & OAuth surface
 
-What Plat5 Auth exposes. It is a lean, standards-compliant **OpenID Connect 1.0 + OAuth 2.0** provider issuing ES256-signed JWT access tokens, rotating refresh tokens, and (when `openid` scope is requested) OIDC ID tokens.
+What Plat5 Auth exposes. It is a **minimal development and small self-hosted reference OpenID Connect 1.0 + OAuth 2.0 issuer** issuing ES256-signed RFC 9068 JWT access tokens (`typ: "at+jwt"`), rotating refresh tokens, and (when `openid` scope is requested) OIDC ID tokens.
 
 Tokens carry no display name. A relying party like Plat5 owns a person's profile/display name, while Plat5 Auth attests the verified `email` (`email_verified: true`) by default (opt-out via `AUTH_TOKEN_EMAIL=false`).
+
+## Positioning & scope limits
+
+Plat5 Auth is intentionally small and opinionated for local development, CI/E2E tests, and small self-hosted deployments with password + email-code login:
+
+- **Supported grants:** `authorization_code` (public clients with mandatory PKCE `S256`, `token_endpoint_auth_methods_supported: ["none"]`) and `refresh_token` (rotating with family reuse detection).
+- **Supported scopes:** `openid`, `email`, and `offline_access` only; unknown scopes are rejected with `invalid_scope`.
+- **Standard claims only:** `sub`, `iss`, `aud`, `exp`, `iat`, `nonce`, `client_id` (access tokens), `email`, and `email_verified`.
+- **Intentionally omitted:** No custom JWT claims, groups, or roles; no `client_credentials` (M2M) grant or confidential client authentication; no SAML/OIDC federation, SCIM directory sync, or MFA/passkeys.
+- **Enterprise SSO & M2M:** If you need enterprise SSO, MFA, custom policy claims (such as operator groups/roles), or `client_credentials` machine-to-machine tokens, deploy a full-featured IdP such as **Keycloak**, **Auth0**, **Okta**, or **WorkOS**. Plat5 and Operator accept any standard OIDC/JWKS issuer.
 
 ## Endpoints (local compose)
 
@@ -44,10 +54,13 @@ Per-client `redirect_uris` and `audiences` are enforced on `/authorize`, `/token
 
 ## Auth flows
 
-- Password codes via email when `SMTP_*` is set (BYO SMTP); codes are logged only when `AUTH_DEV_MODE=true`.
-- OAuth 2.0 / OIDC authorization code + mandatory PKCE (`code_challenge` + `code_challenge_method=S256`, RFC 7636) and rotating refresh tokens with family reuse detection. Requests to `/authorize` without a valid 43-character base64url `S256` `code_challenge` are rejected with `400 invalid_request`; `/token` requires a matching RFC 7636 `code_verifier`.
-- `scope` (e.g. `openid email`) and `nonce` on `/authorize` are persisted through authorization code exchange (and `scope` across refresh rotation) to mint OIDC `id_token`s.
+- Password verification codes via email when `SMTP_*` is set (BYO SMTP); codes are logged only when `AUTH_DEV_MODE=true`.
+- OAuth 2.0 / OIDC authorization code + mandatory PKCE (`code_challenge` + `code_challenge_method=S256`, RFC 7636) and rotating refresh tokens with family reuse detection. Requests to `/authorize` without a valid 43-character base64url `S256` `code_challenge` are rejected with `400 invalid_request`; `/token` requires a matching RFC 7636 `code_verifier`. `client_credentials` and confidential client auth are not supported.
+- Supported scopes are strictly `openid`, `email`, and `offline_access`. `scope` and `nonce` on `/authorize` are persisted through authorization code exchange (and `scope` across refresh rotation) to mint OIDC `id_token`s.
 - Default first UI after `/authorize` is password **login** (`/login`). Add `prompt=create` to land on **register** (`/register`) instead (unless `AUTH_DISABLE_SIGNUP=true`).
+- **Single-use invites (`/invite/<token>`):**
+  - **Email-locked invites (`auth invite create --email user@example.com`):** the administrator pre-binds the email address; redeeming the invite sets a password and creates the user with `email_verified: true` without requiring SMTP (works with `AUTH_DISABLE_SIGNUP=true` and no SMTP).
+  - **Unlocked invites (`auth invite create` without `--email`):** the invitee chooses an email and password, then confirms a 6-digit email verification code (delivered via `SMTP_*`, or logged when `AUTH_DEV_MODE=true`) before the invite is atomically redeemed with `email_verified: true`. When neither `SMTP_*` nor `AUTH_DEV_MODE=true` is configured, `/invite/<token>` refuses unlocked invites so users can never be created with an unverified email dead-end.
 
 ## Dev-only token mint
 

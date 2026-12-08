@@ -200,3 +200,30 @@ func TestTrustedProxiesResolve(t *testing.T) {
 		t.Fatalf("v4-in-v6 peer: got %q, want 198.51.100.2", got)
 	}
 }
+
+func TestArgon2ConcurrencyConfigValidation(t *testing.T) {
+	base := map[string]string{
+		"DATABASE_URL":  "postgres://u:p@localhost:5432/db",
+		"AUTH_DEV_MODE": "true",
+	}
+	cfg, err := Load(mapEnv(base))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.Argon2Concurrency < 2 || cfg.Argon2Concurrency > 4 {
+		t.Fatalf("default Argon2Concurrency=%d, want in [2, 4]", cfg.Argon2Concurrency)
+	}
+
+	base["AUTH_ARGON2_CONCURRENCY"] = "12"
+	cfg, err = Load(mapEnv(base))
+	if err != nil || cfg.Argon2Concurrency != 12 {
+		t.Fatalf("Load override: cfg=%+v err=%v", cfg, err)
+	}
+
+	for _, bad := range []string{"0", "65", "not-a-number"} {
+		base["AUTH_ARGON2_CONCURRENCY"] = bad
+		if _, err := Load(mapEnv(base)); err == nil || !strings.Contains(err.Error(), "AUTH_ARGON2_CONCURRENCY") {
+			t.Fatalf("expected AUTH_ARGON2_CONCURRENCY error for %q, got %v", bad, err)
+		}
+	}
+}

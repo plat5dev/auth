@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -110,6 +111,7 @@ type VerificationPurpose string
 const (
 	PurposeRegister VerificationPurpose = "register"
 	PurposeReset    VerificationPurpose = "reset"
+	PurposeInvite   VerificationPurpose = "invite"
 )
 
 type VerificationCode struct {
@@ -117,6 +119,7 @@ type VerificationCode struct {
 	Purpose      VerificationPurpose
 	Email        string
 	SessionID    string
+	InviteID     string
 	CodeHash     string
 	PasswordHash string
 	Attempts     int
@@ -147,12 +150,17 @@ type CreatedInvite struct {
 	ExpiresAt time.Time
 }
 
+// ErrInviteInvalid is returned when an invite referenced by a verification
+// code does not exist, has already been used, or has expired.
+var ErrInviteInvalid = errors.New("invite invalid or expired")
+
 type RedeemStatus string
 
 const (
-	RedeemOK       RedeemStatus = "ok"
-	RedeemInvalid  RedeemStatus = "invalid"
-	RedeemConflict RedeemStatus = "conflict"
+	RedeemOK          RedeemStatus = "ok"
+	RedeemInvalid     RedeemStatus = "invalid"
+	RedeemConflict    RedeemStatus = "conflict"
+	RedeemCodeInvalid RedeemStatus = "code_invalid"
 )
 
 type PasswordUser struct {
@@ -181,7 +189,7 @@ type Store interface {
 	GetSession(ctx context.Context, id string) (*AuthSession, error)
 	ConsumeSession(ctx context.Context, id string) (bool, error)
 	CreateVerificationCode(ctx context.Context, v VerificationCode) (string, error)
-	ClaimVerificationAttempt(ctx context.Context, purpose VerificationPurpose, email, sessionID string, maxAttempts int) (*VerificationCode, error)
+	ClaimVerificationAttempt(ctx context.Context, purpose VerificationPurpose, email, bindingID string, maxAttempts int) (*VerificationCode, error)
 	ConsumeVerificationCode(ctx context.Context, id string) (bool, error)
 
 	// Auth codes & refresh tokens
@@ -196,6 +204,7 @@ type Store interface {
 	CreateInvite(ctx context.Context, email string, ttl time.Duration) (*CreatedInvite, error)
 	FindValidInvite(ctx context.Context, token string) (*Invite, error)
 	RedeemInvite(ctx context.Context, token, email, passwordHash string) (RedeemStatus, *Invite, User, error)
+	RedeemInviteWithCode(ctx context.Context, token, codeID, email, passwordHash string) (RedeemStatus, *Invite, User, error)
 	ListInvites(ctx context.Context) ([]Invite, error)
 	RevokeInvite(ctx context.Context, id string) (bool, error)
 

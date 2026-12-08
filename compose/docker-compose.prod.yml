@@ -1,5 +1,5 @@
 # Production stack — pulls ghcr.io/plat5dev/auth:${AUTH_VERSION}.
-# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.7.0).
+# Pin: AUTH_VERSION (tag from this repo's v* releases, e.g. v0.8.0).
 # Build locally: add -f docker-compose.prod.build.yml and --build.
 name: auth
 
@@ -69,12 +69,13 @@ services:
       DATABASE_URL: ${AUTH_DATABASE_URL:-postgres://auth_app:${AUTH_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-auth}?sslmode=disable}
       INTERNAL_PORT: 5001
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      # Envelope-encryption KEK for signing_keys.private_jwk (required in production; 32-byte base64 or hex).
+      # Envelope-encryption KEK for signing_keys.private_jwk (required in production).
+      # Single 32-byte key (base64url, base64, or 64-char hex; id "k1") or comma-separated
+      # "<id>:<base64url-32-byte-key>" entries for zero-downtime rotation (first entry encrypts new keys).
       AUTH_KEY_ENCRYPTION_KEY: ${AUTH_KEY_ENCRYPTION_KEY:?AUTH_KEY_ENCRYPTION_KEY is required}
-      AUTH_KEY_ENCRYPTION_KEY_ID: ${AUTH_KEY_ENCRYPTION_KEY_ID:-}
-      AUTH_KEY_ENCRYPTION_PREVIOUS_KEYS: ${AUTH_KEY_ENCRYPTION_PREVIOUS_KEYS:-}
-      # BYO SMTP — required only for self-service registration / password reset.
-      # Leave empty when running AUTH_DISABLE_SIGNUP=true (CLI + invite links).
+      # BYO SMTP — required for self-service registration, password reset, and unlocked
+      # invites (unless AUTH_DEV_MODE=true). Leave empty when running AUTH_DISABLE_SIGNUP=true
+      # with CLI user management and email-locked (`--email`) invites only.
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -91,6 +92,7 @@ services:
       AUTH_ALLOWED_ORIGINS: ${AUTH_ALLOWED_ORIGINS:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       AUTH_TOKEN_EMAIL: ${AUTH_TOKEN_EMAIL:-}
+      AUTH_ARGON2_CONCURRENCY: ${AUTH_ARGON2_CONCURRENCY:-}
       AUTH_DISPLAY_NAME: ${AUTH_DISPLAY_NAME:-Plat5}
       AUTH_THEME_FILE: ${AUTH_THEME_FILE:-}
       OTEL_SERVICE_NAME: issuer

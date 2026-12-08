@@ -1,12 +1,31 @@
 package telemetry
 
 import (
+	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+// NormalizeHTTPMethod restricts HTTP method labels and span names to a fixed
+// allowlist so arbitrary client-supplied methods cannot cause unbounded
+// Prometheus or OpenTelemetry cardinality.
+func NormalizeHTTPMethod(method string) string {
+	switch method {
+	case http.MethodGet,
+		http.MethodHead,
+		http.MethodPost,
+		http.MethodPut,
+		http.MethodPatch,
+		http.MethodDelete,
+		http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
 
 // Metrics exposes all documented HTTP, DB, and auth_* Prometheus instruments.
 type Metrics struct {
@@ -79,11 +98,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	return m
 }
 
-// ObserveHTTP records HTTP request count and duration.
+// ObserveHTTP records HTTP request count and duration using a normalized method label.
 func (m *Metrics) ObserveHTTP(method, route string, status int, d time.Duration) {
 	if m == nil {
 		return
 	}
+	method = NormalizeHTTPMethod(method)
 	code := strconv.Itoa(status)
 	m.HTTPRequests.WithLabelValues(method, route, code).Inc()
 	m.HTTPDuration.WithLabelValues(method, route, code).Observe(d.Seconds())

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -195,7 +196,7 @@ func TestPostgresInvitesEmailVerifiedAndAuthCodeAndPurge(t *testing.T) {
 		t.Fatalf("HashPassword: %v", err)
 	}
 
-	// Locked invite -> email_verified = true; unlocked invite -> email_verified = false.
+	// Locked invite -> email_verified = true; unlocked invite requires a verified PurposeInvite code -> email_verified = true.
 	lockedInv, err := s.CreateInvite(ctx, "locked@example.com", time.Hour)
 	if err != nil {
 		t.Fatalf("CreateInvite locked: %v", err)
@@ -211,15 +212,56 @@ func TestPostgresInvitesEmailVerifiedAndAuthCodeAndPurge(t *testing.T) {
 	if err != nil || stLocked != RedeemOK || !uLocked.EmailVerified {
 		t.Fatalf("locked invite redeem: status=%v user=%+v err=%v", stLocked, uLocked, err)
 	}
-	stUnlocked, _, uUnlocked, err := s.RedeemInvite(ctx, unlockedInv.Token, "open@example.com", hash)
-	if err != nil || stUnlocked != RedeemOK || uUnlocked.EmailVerified {
-		t.Fatalf("unlocked invite must set email_verified=false: status=%v user=%+v err=%v", stUnlocked, uUnlocked, err)
+	// Unlocked invite without a verification code must be refused without consuming the invite.
+	stUnverified, _, _, err := s.RedeemInvite(ctx, unlockedInv.Token, "open@example.com", hash)
+	if err != nil || stUnverified != RedeemCodeInvalid {
+		t.Fatalf("unlocked invite without code must return RedeemCodeInvalid: status=%v err=%v", stUnverified, err)
+	}
+	// Create + claim PurposeInvite verification code, then redeem atomically -> email_verified = true.
+	invCodeID, err := s.CreateVerificationCode(ctx, VerificationCode{
+		Purpose:      PurposeInvite,
+		Email:        "open@example.com",
+		InviteID:     unlockedInv.ID,
+		CodeHash:     crypto.SHA256Hex("246810"),
+		PasswordHash: hash,
+		ExpiresAt:    time.Now().Add(10 * time.Minute),
+	})
+	if err != nil || invCodeID == "" {
+		t.Fatalf("CreateVerificationCode invite: %q err=%v", invCodeID, err)
+	}
+	claimedInv, err := s.ClaimVerificationAttempt(ctx, PurposeInvite, "open@example.com", unlockedInv.ID, 5)
+	if err != nil || claimedInv == nil || claimedInv.ID != invCodeID || claimedInv.InviteID != unlockedInv.ID || claimedInv.Attempts != 1 {
+		t.Fatalf("ClaimVerificationAttempt invite: %+v err=%v", claimedInv, err)
+	}
+	// Wrong email cannot use another email's verification code.
+	stWrongEmail, _, _, err := s.RedeemInviteWithCode(ctx, unlockedInv.Token, invCodeID, "other@example.com", hash)
+	if err != nil || stWrongEmail != RedeemCodeInvalid {
+		t.Fatalf("mismatched email must return RedeemCodeInvalid: status=%v err=%v", stWrongEmail, err)
+	}
+	stUnlocked, _, uUnlocked, err := s.RedeemInviteWithCode(ctx, unlockedInv.Token, invCodeID, "open@example.com", hash)
+	if err != nil || stUnlocked != RedeemOK || !uUnlocked.EmailVerified {
+		t.Fatalf("unlocked invite with verified code must set email_verified=true: status=%v user=%+v err=%v", stUnlocked, uUnlocked, err)
+	}
+	// Invite is now consumed.
+	if foundAfter, err := s.FindValidInvite(ctx, unlockedInv.Token); err != nil || foundAfter != nil {
+		t.Fatalf("expected redeemed unlocked invite to be unavailable, got %+v err=%v", foundAfter, err)
+	}
+	// Creating a new verification code for an already-redeemed invite returns ErrInviteInvalid.
+	if _, err := s.CreateVerificationCode(ctx, VerificationCode{
+		Purpose:      PurposeInvite,
+		Email:        "late@example.com",
+		InviteID:     unlockedInv.ID,
+		CodeHash:     crypto.SHA256Hex("111111"),
+		PasswordHash: hash,
+		ExpiresAt:    time.Now().Add(10 * time.Minute),
+	}); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("expected ErrInviteInvalid for consumed invite, got %v", err)
 	}
 
-	// AuthCode ConsumeAuthCode joins live users.email_verified.
-	codeHash := crypto.SHA256Hex("auth-code-open")
+	// AuthCode ConsumeAuthCode joins live users.email_verified (both true and false).
+	verifiedCodeHash := crypto.SHA256Hex("auth-code-open")
 	if err := s.CreateAuthCode(ctx, AuthCode{
-		CodeHash:            codeHash,
+		CodeHash:            verifiedCodeHash,
 		UserID:              uUnlocked.ID,
 		Email:               "open@example.com",
 		ClientID:            "plat5",
@@ -229,11 +271,34 @@ func TestPostgresInvitesEmailVerifiedAndAuthCodeAndPurge(t *testing.T) {
 		CodeChallengeMethod: "S256",
 		ExpiresAt:           time.Now().Add(time.Minute),
 	}); err != nil {
-		t.Fatalf("CreateAuthCode: %v", err)
+		t.Fatalf("CreateAuthCode verified: %v", err)
 	}
-	consumed, err := s.ConsumeAuthCode(ctx, codeHash)
-	if err != nil || consumed == nil || consumed.EmailVerified {
-		t.Fatalf("expected EmailVerified=false on consumed auth code for unlocked invite user, got %+v err=%v", consumed, err)
+	consumedVerified, err := s.ConsumeAuthCode(ctx, verifiedCodeHash)
+	if err != nil || consumedVerified == nil || !consumedVerified.EmailVerified {
+		t.Fatalf("expected EmailVerified=true on consumed auth code for verified invite user, got %+v err=%v", consumedVerified, err)
+	}
+
+	uUnverified, err := s.SetUserPasswordAtomic(ctx, "unverified@example.com", hash, false)
+	if err != nil || uUnverified.EmailVerified {
+		t.Fatalf("SetUserPasswordAtomic unverified: %+v err=%v", uUnverified, err)
+	}
+	unverifiedCodeHash := crypto.SHA256Hex("auth-code-unverified")
+	if err := s.CreateAuthCode(ctx, AuthCode{
+		CodeHash:            unverifiedCodeHash,
+		UserID:              uUnverified.ID,
+		Email:               "unverified@example.com",
+		ClientID:            "plat5",
+		RedirectURI:         "https://app.example.com/cb",
+		Scope:               "openid email",
+		CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		CodeChallengeMethod: "S256",
+		ExpiresAt:           time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateAuthCode unverified: %v", err)
+	}
+	consumedUnverified, err := s.ConsumeAuthCode(ctx, unverifiedCodeHash)
+	if err != nil || consumedUnverified == nil || consumedUnverified.EmailVerified {
+		t.Fatalf("expected EmailVerified=false on consumed auth code for unverified user, got %+v err=%v", consumedUnverified, err)
 	}
 
 	// Invite list & revoke.

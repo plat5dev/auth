@@ -114,6 +114,37 @@ func clearSessionCookie(isHTTPS bool) *http.Cookie {
 	}
 }
 
+func inviteVerifyCookieName(isHTTPS bool) string {
+	if isHTTPS {
+		return inviteVerifyCookieHTTPS
+	}
+	return inviteVerifyCookieHTTP
+}
+
+func buildInviteVerifyCookie(challenge string, isHTTPS bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     inviteVerifyCookieName(isHTTPS),
+		Value:    challenge,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(verificationCodeTTL.Seconds()),
+		Secure:   isHTTPS,
+	}
+}
+
+func clearInviteVerifyCookie(isHTTPS bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     inviteVerifyCookieName(isHTTPS),
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+		Secure:   isHTTPS,
+	}
+}
+
 func sessionFormActionHeaders(sess *store.AuthSession) map[string]string {
 	u, err := url.Parse(sess.RedirectURI)
 	if err != nil || u.Scheme == "" || u.Host == "" {

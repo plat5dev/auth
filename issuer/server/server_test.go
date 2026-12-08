@@ -408,7 +408,7 @@ func TestAuthorizeRFC6749RedirectsAndScopeAllowlist(t *testing.T) {
 	}
 }
 
-func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
+func TestUnlockedInviteRequiresEmailVerificationAndSetsVerified(t *testing.T) {
 	h := newTestServer(t)
 	ctx := context.Background()
 
@@ -417,6 +417,8 @@ func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInvite: %v", err)
 	}
+
+	// Step 1: submit email + password -> dispatches 6-digit code and renders verify form.
 	invForm := url.Values{
 		"email":    {"selfclaimed@example.com"},
 		"password": {"invite-pass-1"},
@@ -426,11 +428,66 @@ func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	h.srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("redeem unlocked invite status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `name="step" value="verify"`) {
+		t.Fatalf("expected verify step on unlocked invite, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if *h.lastCode == "" {
+		t.Fatal("expected 6-digit verification code to be dispatched")
+	}
+	inviteCookie := findCookie(rec, inviteVerifyCookieHTTPS)
+	if inviteCookie == nil || inviteCookie.Value == "" || !inviteCookie.HttpOnly || !inviteCookie.Secure {
+		t.Fatalf("expected HttpOnly Secure %s cookie on step 1, got %+v", inviteVerifyCookieHTTPS, inviteCookie)
 	}
 
-	// Sign in via PKCE -> token & /userinfo MUST report email_verified: false.
+	// Invite must not be consumed before the code is verified.
+	if found, err := h.st.FindValidInvite(ctx, inv.Token); err != nil || found == nil {
+		t.Fatalf("invite should still be valid before code verification: found=%+v err=%v", found, err)
+	}
+
+	// Step 2a: wrong code is rejected without consuming the invite.
+	badVerify := url.Values{
+		"step":  {"verify"},
+		"email": {"selfclaimed@example.com"},
+		"code":  {"000000"},
+	}.Encode()
+	if *h.lastCode == "000000" {
+		badVerify = url.Values{"step": {"verify"}, "email": {"selfclaimed@example.com"}, "code": {"111111"}}.Encode()
+	}
+	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/invite/"+inv.Token, strings.NewReader(badVerify))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(inviteCookie)
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Invalid verification code.") {
+		t.Fatalf("expected 400 on wrong code, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Step 2b: valid code + challenge cookie redeems the invite atomically with email_verified = true.
+	goodVerify := url.Values{
+		"step":  {"verify"},
+		"email": {"selfclaimed@example.com"},
+		"code":  {*h.lastCode},
+	}.Encode()
+	req = httptest.NewRequest(http.MethodPost, "https://auth.example.com/invite/"+inv.Token, strings.NewReader(goodVerify))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(inviteCookie)
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Account ready") {
+		t.Fatalf("verify unlocked invite status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if cleared := findCookie(rec, inviteVerifyCookieHTTPS); cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("expected %s cookie cleared on redemption, got %+v", inviteVerifyCookieHTTPS, cleared)
+	}
+
+	// Subsequent GET must report 410 Gone (invite consumed).
+	rec = httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/invite/"+inv.Token, nil))
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expected 410 after invite redemption, got %d", rec.Code)
+	}
+
+	// Sign in via PKCE -> access token & /userinfo MUST report email_verified: true.
 	verifier, challenge := pkcePair()
 	rec = httptest.NewRecorder()
 	h.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://auth.example.com/authorize?"+url.Values{
@@ -471,8 +528,8 @@ func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyAccessToken: %v", err)
 	}
-	if claims.Email != "selfclaimed@example.com" || claims.EmailVerified {
-		t.Fatalf("expected email_verified=false for unlocked invite user, got %+v", claims)
+	if claims.Email != "selfclaimed@example.com" || !claims.EmailVerified {
+		t.Fatalf("expected email_verified=true for verified unlocked invite user, got %+v", claims)
 	}
 
 	uiReq := httptest.NewRequest(http.MethodGet, "https://auth.example.com/userinfo", nil)
@@ -481,8 +538,57 @@ func TestUnlockedInviteEmailUnverifiedUntilReset(t *testing.T) {
 	h.srv.ServeHTTP(rec, uiReq)
 	var uiBody map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &uiBody)
-	if uiBody["email_verified"] != false {
-		t.Fatalf("expected /userinfo email_verified=false, got %+v", uiBody)
+	if uiBody["email_verified"] != true {
+		t.Fatalf("expected /userinfo email_verified=true, got %+v", uiBody)
+	}
+}
+
+func TestUnlockedInviteRefusedWithoutSMTPInProd(t *testing.T) {
+	h := newTestServer(t, func(cfg *config.Config, _ *Deps) {
+		cfg.DevMode = false
+		cfg.SMTP = config.SMTPConfig{}
+	})
+	ctx := context.Background()
+
+	unlockedInv, err := h.st.CreateInvite(ctx, "", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateInvite unlocked: %v", err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		var body io.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader(url.Values{
+				"email":    {"open@example.com"},
+				"password": {"invite-pass-1"},
+				"confirm":  {"invite-pass-1"},
+			}.Encode())
+		}
+		req := httptest.NewRequest(method, "https://auth.example.com/invite/"+unlockedInv.Token, body)
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		rec := httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "Unlocked invites require SMTP email verification to be configured; ask your administrator for an email-locked invite.") {
+			t.Fatalf("%s unlocked invite without SMTP: status=%d body=%s", method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Email-locked invite continues to work in prod without SMTP.
+	lockedInv, err := h.st.CreateInvite(ctx, "locked@example.com", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateInvite locked: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://auth.example.com/invite/"+lockedInv.Token, strings.NewReader(url.Values{
+		"email":    {"locked@example.com"},
+		"password": {"invite-pass-1"},
+		"confirm":  {"invite-pass-1"},
+	}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Account ready") {
+		t.Fatalf("locked invite without SMTP should succeed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

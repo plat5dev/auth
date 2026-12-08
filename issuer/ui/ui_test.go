@@ -70,4 +70,20 @@ func TestRenderAuthPageSanitizesStyleBreakoutAndVerifyLinks(t *testing.T) {
 	if !strings.Contains(resetVerify, `href="/reset"`) || !strings.Contains(resetVerify, `href="/login"`) {
 		t.Fatalf("reset verify missing restart/login links: %s", resetVerify)
 	}
+	invLocked := RenderInviteFormPage(rc, "a@b.com", "a@b.com", "")
+	if !strings.Contains(invLocked, `value="a@b.com" readonly />`) || !strings.Contains(invLocked, "Create account") {
+		t.Fatalf("locked invite form missing readonly/button: %s", invLocked)
+	}
+	invUnlocked := RenderInviteFormPage(rc, "", "", "")
+	if strings.Contains(invUnlocked, ` readonly />`) || !strings.Contains(invUnlocked, "6-digit verification code") {
+		t.Fatalf("unlocked invite form unexpected output: %s", invUnlocked)
+	}
+	invVerify := RenderInviteVerifyPage(rc, "a@b.com", "")
+	if !strings.Contains(invVerify, `name="step" value="verify"`) || !strings.Contains(invVerify, `name="email" value="a@b.com"`) {
+		t.Fatalf("invite verify page missing hidden fields: %s", invVerify)
+	}
+	invUnavail := RenderInviteEmailVerificationUnavailablePage(rc)
+	if !strings.Contains(invUnavail, "Unlocked invites require SMTP email verification to be configured; ask your administrator for an email-locked invite.") {
+		t.Fatalf("invite email verification unavailable page unexpected output: %s", invUnavail)
+	}
 }

@@ -1,6 +1,8 @@
 # Plat5 Auth
 
-Optional **reference OpenID Connect 1.0 + OAuth 2.0 issuer** (ES256 JWKS, OIDC discovery, `/userinfo`, authorization code + PKCE `S256`, `id_token`, rotating refresh tokens, password + email verification codes, invite onboarding) for the Plat5 product family. Written in Go as a single static binary (`serve`, `migrate`, `user`, `invite`).
+Optional **minimal dev / small-self-hosted reference OpenID Connect 1.0 + OAuth 2.0 issuer** (ES256 JWKS, OIDC discovery, `/userinfo`, authorization code + PKCE `S256`, `id_token`, rotating refresh tokens, password + email verification codes, verified-email invite onboarding) for the Plat5 product family. Written in Go as a single static binary (`serve`, `migrate`, `keys`, `user`, `invite`).
+
+**Scope:** Supports only public PKCE interactive logins (`authorization_code`, `refresh_token`), standard scopes (`openid`, `email`, `offline_access`), and standard claims (`sub`, `email`, `email_verified`). It intentionally does **not** implement custom JWT claims/groups, `client_credentials` M2M grants, MFA, or SAML/OIDC federation — for enterprise SSO, custom policy claims, or M2M tokens, use **Keycloak**, **Auth0**, **Okta**, or **WorkOS** instead. See [`docs/oauth-surface.md`](docs/oauth-surface.md).
 
 Self-contained: own compose network, own Postgres with least-privilege `auth_owner`/`auth_app` roles, own docs. Listens on `5000` (dev compose publishes host `5401`).
 

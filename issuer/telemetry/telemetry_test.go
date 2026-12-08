@@ -137,3 +137,41 @@ func TestMetricsExposedOnScrapeEndpoint(t *testing.T) {
 	}
 	_ = attribute.String("unused_check", "")
 }
+
+func TestNormalizeHTTPMethodAndObserveHTTPCardinalityCap(t *testing.T) {
+	for _, allowed := range []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} {
+		if got := NormalizeHTTPMethod(allowed); got != allowed {
+			t.Fatalf("NormalizeHTTPMethod(%q) = %q, want %q", allowed, got, allowed)
+		}
+	}
+	for _, custom := range []string{"PROPFIND", "CUSTOM_METHOD_99", "TRACE", "CONNECT", "get", ""} {
+		if got := NormalizeHTTPMethod(custom); got != "OTHER" {
+			t.Fatalf("NormalizeHTTPMethod(%q) = %q, want OTHER", custom, got)
+		}
+	}
+
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	prov, err := Init(context.Background(), "auth", "test")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	prov.Metrics.ObserveHTTP("PROPFIND", "unmatched", 404, time.Millisecond)
+	prov.Metrics.ObserveHTTP("CUSTOM_METHOD_99", "unmatched", 404, 2*time.Millisecond)
+
+	rec := httptest.NewRecorder()
+	prov.MetricsHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`http_requests_total{method="OTHER",route="unmatched",status_code="404"} 2`,
+		`http_request_duration_seconds_count{method="OTHER",route="unmatched",status_code="404"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected metric %q in /metrics output:\n%s", want, body)
+		}
+	}
+	for _, forbidden := range []string{"PROPFIND", "CUSTOM_METHOD_99"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("unexpected unbounded method %q leaked into /metrics output", forbidden)
+		}
+	}
+}

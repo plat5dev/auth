@@ -9,8 +9,9 @@ import (
 )
 
 // NewInternalHandler builds the internal HTTP handler for /health/live, /health/ready, and /metrics.
-// Health responses match Plat5's standard {"status":"healthy"|"unhealthy"} contract and flip
-// /health/ready to 503 immediately while draining.
+// /health/live reports process liveness only (returns 200 while serving, independent of DB and drain state).
+// /health/ready reports readiness (verifies DB connectivity and flips to 503 immediately while draining).
+// Health responses match Plat5's standard {"status":"healthy"|"unhealthy"} contract.
 func NewInternalHandler(checkReady func(context.Context) error, draining *atomic.Bool, metricsHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health/live", func(w http.ResponseWriter, r *http.Request) {

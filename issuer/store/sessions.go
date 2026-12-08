@@ -60,29 +60,66 @@ func (s *PostgresStore) CreateVerificationCode(ctx context.Context, v Verificati
 	start := time.Now()
 	id := ulid.Make().String()
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			UPDATE verification_codes
-			SET used_at = now(), password_hash = NULL
-			WHERE purpose = $1 AND email = $2 AND session_id = $3 AND used_at IS NULL
-		`, string(v.Purpose), v.Email, v.SessionID); err != nil {
-			return err
+		if v.Purpose == PurposeInvite {
+			// Acquire FOR KEY SHARE on the parent invite row BEFORE updating
+			// verification_codes so lock ordering (auth_invites -> verification_codes)
+			// matches redeemInvite and RevokeInvite, preventing AB-BA deadlocks.
+			if v.InviteID != "" {
+				var ok int
+				err := tx.QueryRow(ctx, `
+					SELECT 1 FROM auth_invites
+					WHERE id = $1 AND used_at IS NULL AND expires_at > now()
+					FOR KEY SHARE
+				`, v.InviteID).Scan(&ok)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrInviteInvalid
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE verification_codes
+				SET used_at = now(), password_hash = NULL
+				WHERE purpose = $1 AND email = $2 AND invite_id = $3 AND used_at IS NULL
+			`, string(v.Purpose), v.Email, v.InviteID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE verification_codes
+				SET used_at = now(), password_hash = NULL
+				WHERE purpose = $1 AND email = $2 AND session_id = $3 AND used_at IS NULL
+			`, string(v.Purpose), v.Email, v.SessionID); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO verification_codes (id, purpose, email, session_id, code_hash, password_hash, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, id, string(v.Purpose), v.Email, v.SessionID, v.CodeHash, nullableText(v.PasswordHash), v.ExpiresAt)
+			INSERT INTO verification_codes (id, purpose, email, session_id, invite_id, code_hash, password_hash, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, id, string(v.Purpose), v.Email, nullableText(v.SessionID), nullableText(v.InviteID), v.CodeHash, nullableText(v.PasswordHash), v.ExpiresAt)
 		return err
 	})
-	s.observe("create_verification_code", start, err)
-	return id, err
+	obsErr := err
+	if errors.Is(err, ErrInviteInvalid) {
+		obsErr = nil
+	}
+	s.observe("create_verification_code", start, obsErr)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
-func (s *PostgresStore) ClaimVerificationAttempt(ctx context.Context, purpose VerificationPurpose, email, sessionID string, maxAttempts int) (*VerificationCode, error) {
+// ClaimVerificationAttempt atomically increments the attempt counter for the
+// newest active verification code matching (purpose, email, bindingID), where
+// bindingID is session_id for register/reset and invite_id for invite.
+func (s *PostgresStore) ClaimVerificationAttempt(ctx context.Context, purpose VerificationPurpose, email, bindingID string, maxAttempts int) (*VerificationCode, error) {
 	start := time.Now()
 	var v VerificationCode
 	var purposeStr string
-	var pwHash *string
-	err := s.pool.QueryRow(ctx, `
+	var sessionID, inviteID, pwHash *string
+	query := `
 		UPDATE verification_codes
 		SET attempts = attempts + 1
 		WHERE id = (
@@ -95,9 +132,27 @@ func (s *PostgresStore) ClaimVerificationAttempt(ctx context.Context, purpose Ve
 		  AND used_at IS NULL
 		  AND expires_at > now()
 		  AND attempts < $4
-		RETURNING id, purpose, email, session_id, code_hash, password_hash, attempts, expires_at, used_at
-	`, string(purpose), email, sessionID, maxAttempts).Scan(
-		&v.ID, &purposeStr, &v.Email, &v.SessionID, &v.CodeHash, &pwHash, &v.Attempts, &v.ExpiresAt, &v.UsedAt,
+		RETURNING id, purpose, email, session_id, invite_id, code_hash, password_hash, attempts, expires_at, used_at
+	`
+	if purpose == PurposeInvite {
+		query = `
+			UPDATE verification_codes
+			SET attempts = attempts + 1
+			WHERE id = (
+				SELECT id FROM verification_codes
+				WHERE purpose = $1 AND email = $2 AND invite_id = $3
+				  AND used_at IS NULL AND expires_at > now()
+				ORDER BY created_at DESC
+				LIMIT 1
+			)
+			  AND used_at IS NULL
+			  AND expires_at > now()
+			  AND attempts < $4
+			RETURNING id, purpose, email, session_id, invite_id, code_hash, password_hash, attempts, expires_at, used_at
+		`
+	}
+	err := s.pool.QueryRow(ctx, query, string(purpose), email, bindingID, maxAttempts).Scan(
+		&v.ID, &purposeStr, &v.Email, &sessionID, &inviteID, &v.CodeHash, &pwHash, &v.Attempts, &v.ExpiresAt, &v.UsedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.observe("claim_verification_attempt", start, nil)
@@ -108,6 +163,8 @@ func (s *PostgresStore) ClaimVerificationAttempt(ctx context.Context, purpose Ve
 		return nil, err
 	}
 	v.Purpose = VerificationPurpose(purposeStr)
+	v.SessionID = derefText(sessionID)
+	v.InviteID = derefText(inviteID)
 	v.PasswordHash = derefText(pwHash)
 	return &v, nil
 }

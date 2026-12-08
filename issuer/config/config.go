@@ -44,6 +44,7 @@ type Config struct {
 	DevMode           bool
 	DevUsers          []DevUser
 	SMTP              SMTPConfig
+	Argon2Concurrency int
 }
 
 // DevUser is a pre-seeded local development user from AUTH_DEV_USERS.
@@ -697,6 +698,26 @@ func ParseTTL(raw string) (time.Duration, error) {
 	return time.Duration(n) * unit, nil
 }
 
+// ParseSMTPConfig parses optional outbound SMTP settings from getenv.
+func ParseSMTPConfig(getenv func(string) string) (SMTPConfig, error) {
+	smtpPort, err := ParsePort("SMTP_PORT", getenv("SMTP_PORT"), 587)
+	if err != nil {
+		return SMTPConfig{}, err
+	}
+	smtpTLSInsecure, err := ParseStrictBool("SMTP_TLS_INSECURE", getenv("SMTP_TLS_INSECURE"))
+	if err != nil {
+		return SMTPConfig{}, err
+	}
+	return SMTPConfig{
+		Host:        strings.TrimSpace(getenv("SMTP_HOST")),
+		Port:        smtpPort,
+		User:        strings.TrimSpace(getenv("SMTP_USER")),
+		Pass:        getenv("SMTP_PASS"),
+		From:        strings.TrimSpace(getenv("SMTP_FROM")),
+		TLSInsecure: smtpTLSInsecure,
+	}, nil
+}
+
 // Load parses and validates the complete server configuration from getenv.
 func Load(getenv func(string) string) (*Config, error) {
 	dbURL := strings.TrimSpace(getenv("DATABASE_URL"))
@@ -771,24 +792,16 @@ func Load(getenv func(string) string) (*Config, error) {
 	if len(devUsers) > 0 && !devMode {
 		return nil, errors.New("AUTH_DEV_USERS needs AUTH_DEV_MODE=true")
 	}
-	smtpPort, err := ParsePort("SMTP_PORT", getenv("SMTP_PORT"), 587)
+	smtpCfg, err := ParseSMTPConfig(getenv)
 	if err != nil {
 		return nil, err
-	}
-	smtpTLSInsecure, err := ParseStrictBool("SMTP_TLS_INSECURE", getenv("SMTP_TLS_INSECURE"))
-	if err != nil {
-		return nil, err
-	}
-	smtpCfg := SMTPConfig{
-		Host:        strings.TrimSpace(getenv("SMTP_HOST")),
-		Port:        smtpPort,
-		User:        strings.TrimSpace(getenv("SMTP_USER")),
-		Pass:        getenv("SMTP_PASS"),
-		From:        strings.TrimSpace(getenv("SMTP_FROM")),
-		TLSInsecure: smtpTLSInsecure,
 	}
 	if !devMode && !disableSignup && !smtpCfg.Configured() {
 		return nil, errors.New("SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM must be set unless AUTH_DEV_MODE=true or AUTH_DISABLE_SIGNUP=true")
+	}
+	argonConcurrency, err := crypto.ParseArgon2Concurrency(getenv("AUTH_ARGON2_CONCURRENCY"))
+	if err != nil {
+		return nil, err
 	}
 
 	return &Config{
@@ -809,6 +822,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		DevMode:           devMode,
 		DevUsers:          devUsers,
 		SMTP:              smtpCfg,
+		Argon2Concurrency: argonConcurrency,
 	}, nil
 }
 

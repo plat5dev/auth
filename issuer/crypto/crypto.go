@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -27,6 +29,10 @@ const (
 	argonThreads uint8  = 1
 	argonKeyLen  uint32 = 32
 	argonSaltLen        = 16
+
+	minArgonConcurrency        = 1
+	maxArgonConcurrency        = 64
+	defaultMaxArgonConcurrency = 4
 )
 
 var (
@@ -35,23 +41,79 @@ var (
 
 	// argonSem bounds concurrent Argon2id derivations (64 MiB each) to prevent
 	// OOM under bursty sign-in/registration traffic (A4-3).
-	argonSem = make(chan struct{}, max(2, runtime.NumCPU()))
+	// Defaults to min(max(2, GOMAXPROCS), 4) (<= 256 MiB peak) and may be
+	// overridden via AUTH_ARGON2_CONCURRENCY (1..64) or SetArgon2Concurrency.
+	argonSem atomic.Pointer[chan struct{}]
 )
 
-func acquireArgonSlot(ctx context.Context) error {
+func init() {
+	sem := make(chan struct{}, defaultArgonSemSize())
+	argonSem.Store(&sem)
+}
+
+func currentArgonSem() chan struct{} {
+	return *argonSem.Load()
+}
+
+// SetArgon2Concurrency replaces the global Argon2id concurrency semaphore with
+// capacity n (valid range 1..64). Callers that already acquired a slot release
+// back to the semaphore instance they acquired.
+func SetArgon2Concurrency(n int) error {
+	if n < minArgonConcurrency || n > maxArgonConcurrency {
+		return fmt.Errorf("invalid AUTH_ARGON2_CONCURRENCY %d: must be an integer between %d and %d", n, minArgonConcurrency, maxArgonConcurrency)
+	}
+	sem := make(chan struct{}, n)
+	argonSem.Store(&sem)
+	return nil
+}
+
+// Argon2Concurrency returns the currently configured Argon2id concurrency cap.
+func Argon2Concurrency() int {
+	return cap(currentArgonSem())
+}
+
+func defaultArgonSemSize() int {
+	n, err := ParseArgon2Concurrency(os.Getenv("AUTH_ARGON2_CONCURRENCY"))
+	if err != nil {
+		return defaultArgonConcurrency(runtime.GOMAXPROCS(0))
+	}
+	return n
+}
+
+func defaultArgonConcurrency(procs int) int {
+	return min(max(2, procs), defaultMaxArgonConcurrency)
+}
+
+// ParseArgon2Concurrency parses an optional AUTH_ARGON2_CONCURRENCY override
+// (1..64). When raw is empty, it returns the cgroup-aware default
+// min(max(2, runtime.GOMAXPROCS(0)), 4) (at most 256 MiB peak).
+func ParseArgon2Concurrency(raw string) (int, error) {
+	return parseArgon2Concurrency(raw, runtime.GOMAXPROCS(0))
+}
+
+func parseArgon2Concurrency(raw string, procs int) (int, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return defaultArgonConcurrency(procs), nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minArgonConcurrency || n > maxArgonConcurrency {
+		return 0, fmt.Errorf("invalid AUTH_ARGON2_CONCURRENCY %q: must be an integer between %d and %d", v, minArgonConcurrency, maxArgonConcurrency)
+	}
+	return n, nil
+}
+
+func acquireArgonSlot(ctx context.Context) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sem := currentArgonSem()
 	select {
-	case argonSem <- struct{}{}:
-		return nil
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-}
-
-func releaseArgonSlot() {
-	<-argonSem
 }
 
 // HashPassword hashes a password with Argon2id in standard PHC string format.
@@ -62,10 +124,11 @@ func HashPassword(password string) (string, error) {
 // HashPasswordContext hashes a password with Argon2id while bounding concurrency
 // and respecting context cancellation while waiting for a slot.
 func HashPasswordContext(ctx context.Context, password string) (string, error) {
-	if err := acquireArgonSlot(ctx); err != nil {
+	release, err := acquireArgonSlot(ctx)
+	if err != nil {
 		return "", fmt.Errorf("hash password: %w", err)
 	}
-	defer releaseArgonSlot()
+	defer release()
 
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -117,10 +180,11 @@ func VerifyPasswordContext(ctx context.Context, password, encoded string) (bool,
 	if err != nil || len(expected) == 0 {
 		return false, nil
 	}
-	if err := acquireArgonSlot(ctx); err != nil {
+	release, err := acquireArgonSlot(ctx)
+	if err != nil {
 		return false, err
 	}
-	defer releaseArgonSlot()
+	defer release()
 
 	actual := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(expected)))
 	return subtle.ConstantTimeCompare(actual, expected) == 1, nil

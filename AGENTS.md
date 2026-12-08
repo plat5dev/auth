@@ -6,7 +6,7 @@ Standalone OpenID Connect 1.0 + OAuth 2.0 reference issuer written in Go (`issue
 - **Standalone Go module:** `issuer/` has zero Go dependencies on `plat5`, `operator`, or `cli`. Wire compatibility is enforced strictly via OIDC 1.0, OAuth 2.0 (RFC 6749/7636/9068), and JWKS standards.
 - **Least-privilege Postgres (`users` schema):** `auth migrate` runs as schema owner (`auth_owner`) and grants `APP_ROLE` (`auth_app`) DML only — never DDL and never `DELETE` on `users` or `signing_keys`. `auth serve` enforces this via `db.CheckAppRole` at boot.
 - **Key encryption at rest:** `signing_keys.private_jwk` is AES-256-GCM envelope-encrypted with `AUTH_KEY_ENCRYPTION_KEY` (required whenever `!AUTH_DEV_MODE`). Rotate keys with `auth keys rotate [--revoke-previous]`.
-- **Token types & email verification:** Access tokens are minted with RFC 9068 `typ: "at+jwt"` and `client_id`. `email_verified` is persisted per user in `users.email_verified` (unlocked invites start `false` until email-code verified).
+- **Token types & email verification:** Access tokens are minted with RFC 9068 `typ: "at+jwt"` and `client_id`. `email_verified` is persisted per user in `users.email_verified`; unlocked invites require 6-digit email-code verification (`purpose = 'invite'`) before atomic redemption so all redeemed invites produce `email_verified = true` accounts (refused without SMTP unless `AUTH_DEV_MODE=true`).
 - **Production fail-closed defaults:** When `AUTH_DEV_MODE` is not `"true"`, `PUBLIC_ISSUER_URL` and `AUTH_KEY_ENCRYPTION_KEY` are mandatory at boot.
 
 ## Running Tests
