@@ -17,7 +17,7 @@ Plat5 Auth follows Plat5's [telemetry conventions](https://github.com/plat5dev/p
 | `service.instance.id` | `HOSTNAME`, else OS hostname, else `<service.name>-<pid>` |
 | `deployment.environment` | `development` |
 
-Defaults are merged before `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, so environment overrides always win. Collector authentication uses `OTEL_EXPORTER_OTLP_HEADERS` (and per-signal `_TRACES_` / `_METRICS_` overrides). Invalid `OTEL_*` values fail boot naming the variable.
+Defaults are merged before `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, so environment overrides always win. Collector authentication uses `OTEL_EXPORTER_OTLP_HEADERS` (and per-signal `_TRACES_` / `_METRICS_` overrides). Invalid `OTEL_*` values fail boot and name the variable.
 
 ## Metrics
 

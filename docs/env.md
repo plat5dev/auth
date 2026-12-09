@@ -1,6 +1,6 @@
 # Environment variables
 
-For Plat5 Auth, an optional reference OpenID Connect 1.0 + OAuth 2.0 issuer written in Go.
+Environment variables for Plat5 Auth (`auth serve`, `auth migrate`, tests, and Compose).
 
 ## Issuer (`auth serve`) and migrations (`auth migrate`)
 

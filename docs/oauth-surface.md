@@ -1,18 +1,18 @@
 # OIDC & OAuth surface
 
-What Plat5 Auth exposes. It is a **minimal development and small self-hosted reference OpenID Connect 1.0 + OAuth 2.0 issuer** issuing ES256-signed RFC 9068 JWT access tokens (`typ: "at+jwt"`), rotating refresh tokens, and (when `openid` scope is requested) OIDC ID tokens.
+Plat5 Auth is a **minimal OpenID Connect 1.0 + OAuth 2.0 reference issuer** for local development and small self-hosted deployments. It issues ES256-signed RFC 9068 JWT access tokens (`typ: "at+jwt"`), rotating refresh tokens, and (when `openid` scope is requested) OIDC ID tokens.
 
-Tokens carry no display name. A relying party like Plat5 owns a person's profile/display name, while Plat5 Auth attests the verified `email` (`email_verified: true`) by default (opt-out via `AUTH_TOKEN_EMAIL=false`).
+Tokens carry no display name. Relying parties like Plat5 own user profiles, while Plat5 Auth attests verified `email` (`email_verified: true`) by default (opt out via `AUTH_TOKEN_EMAIL=false`).
 
 ## Positioning & scope limits
 
-Plat5 Auth is intentionally small and opinionated for local development, CI/E2E tests, and small self-hosted deployments with password + email-code login:
+Plat5 Auth is intentionally small and opinionated—built for local development, CI/E2E tests, and small self-hosted deployments using password + email-code login:
 
 - **Supported grants:** `authorization_code` (public clients with mandatory PKCE `S256`, `token_endpoint_auth_methods_supported: ["none"]`) and `refresh_token` (rotating with family reuse detection).
 - **Supported scopes:** `openid`, `email`, and `offline_access` only; unknown scopes are rejected with `invalid_scope`.
 - **Standard claims only:** `sub`, `iss`, `aud`, `exp`, `iat`, `nonce`, `client_id` (access tokens), `email`, and `email_verified`.
 - **Intentionally omitted:** No custom JWT claims, groups, or roles; no `client_credentials` (M2M) grant or confidential client authentication; no SAML/OIDC federation, SCIM directory sync, or MFA/passkeys.
-- **Enterprise SSO & M2M:** If you need enterprise SSO, MFA, custom policy claims (such as operator groups/roles), or `client_credentials` machine-to-machine tokens, deploy a full-featured IdP such as **Keycloak**, **Auth0**, **Okta**, or **WorkOS**. Plat5 and Operator accept any standard OIDC/JWKS issuer.
+- **Enterprise SSO & M2M:** For enterprise SSO, MFA, custom policy claims (such as operator groups/roles), or `client_credentials` machine-to-machine tokens, deploy a full-featured IdP such as **Keycloak**, **Auth0**, **Okta**, or **WorkOS**. Plat5 and Operator accept any standard OIDC/JWKS issuer.
 
 ## Endpoints (local compose)
 
@@ -96,11 +96,11 @@ JWT shape matches normal access tokens (`sub` = user ULID, plus verified `email`
 
 ## Database & Least-Privilege Roles
 
-Own Postgres. Default local DB name: `auth`. Schema `users` (relational tables for users, password credentials, signing keys, auth sessions/codes, refresh tokens, verification codes, and invites).
+Runs on its own Postgres (default local DB name: `auth`, schema `users`) storing users, password credentials, signing keys, auth sessions/codes, refresh tokens, verification codes, and invites.
 
 - `auth migrate` connects as schema owner (`auth_owner`), applies embedded SQL migrations, and grants least-privilege DML permissions to `APP_ROLE` (default `auth_app`).
 - `auth serve` connects as `auth_app` and refuses to boot if the connected role is a superuser, owns schema `users`, or holds `CREATE` privileges.
 
 ## Network boundary
 
-Own Docker network (`auth`). Do not join other products' networks. Publish its port 5000; consumers reach JWKS and OIDC discovery over host or public URL.
+Runs on its own Docker network (`auth`); do not join other products' networks. Publish port 5000 so consumers reach JWKS and OIDC discovery over the host or public URL.

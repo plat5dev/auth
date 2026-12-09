@@ -1,6 +1,6 @@
 # Plat5 Auth docs
 
-Plat5 Auth is an optional reference OpenID Connect 1.0 + OAuth 2.0 issuer of signed JWT access tokens. Its tokens carry no display name: a relying party like Plat5 owns user profiles.
+Plat5 Auth is an optional reference OpenID Connect 1.0 + OAuth 2.0 issuer for signed JWT access tokens. Tokens carry no display name; relying parties like Plat5 own user profiles.
 
 | Document | Purpose |
 |----------|---------|

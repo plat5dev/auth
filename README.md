@@ -1,10 +1,10 @@
 # Plat5 Auth
 
-Optional **minimal dev / small-self-hosted reference OpenID Connect 1.0 + OAuth 2.0 issuer** (ES256 JWKS, OIDC discovery, `/userinfo`, authorization code + PKCE `S256`, `id_token`, rotating refresh tokens, password + email verification codes, verified-email invite onboarding) for the Plat5 product family. Written in Go as a single static binary (`serve`, `migrate`, `keys`, `user`, `invite`).
+A minimal OpenID Connect 1.0 and OAuth 2.0 issuer for local development and small self-hosted Plat5 deployments. Ships as a single static Go binary (`serve`, `migrate`, `keys`, `user`, `invite`) with ES256 JWKS, OIDC discovery, `/userinfo`, authorization code + PKCE `S256`, `id_token`, rotating refresh tokens, password login with email verification codes, and verified-email invite onboarding.
 
-**Scope:** Supports only public PKCE interactive logins (`authorization_code`, `refresh_token`), standard scopes (`openid`, `email`, `offline_access`), and standard claims (`sub`, `email`, `email_verified`). It intentionally does **not** implement custom JWT claims/groups, `client_credentials` M2M grants, MFA, or SAML/OIDC federation — for enterprise SSO, custom policy claims, or M2M tokens, use **Keycloak**, **Auth0**, **Okta**, or **WorkOS** instead. See [`docs/oauth-surface.md`](docs/oauth-surface.md).
+**Scope:** Public PKCE interactive logins only (`authorization_code`, `refresh_token`), standard OAuth scopes (`openid`, `email`, `offline_access`), and standard claims (`sub`, `email`, `email_verified`). Custom JWT claims or groups, `client_credentials` M2M grants, MFA, and SAML/OIDC federation are intentionally out of scope — use **Keycloak**, **Auth0**, **Okta**, or **WorkOS** when you need those. See [`docs/oauth-surface.md`](docs/oauth-surface.md).
 
-Self-contained: own compose network, own Postgres with least-privilege `auth_owner`/`auth_app` roles, own docs. Listens on `5000` (dev compose publishes host `5401`).
+Runs self-contained on its own Compose network and Postgres database with least-privilege `auth_owner` and `auth_app` roles. Listens on port `5000` (dev Compose publishes `5401` on the host).
 
 Image: `ghcr.io/plat5dev/auth` (multi-arch). Pin with **`AUTH_VERSION`**, independent of Plat5 runtime tags.
 
